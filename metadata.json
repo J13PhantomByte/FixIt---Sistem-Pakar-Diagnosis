@@ -1,0 +1,6 @@
+{
+  "name": "FixIt - Sistem Pakar Diagnosis Komputer",
+  "description": "Sistem pakar berbasis aturan (Forward Chaining) untuk mendiagnosis permasalahan komputer dan memberikan panduan solusi bertahap.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
