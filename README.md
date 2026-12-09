@@ -135,17 +135,36 @@ Konfigurasi `vercel.json` menggunakan arsitektur **Vercel Multi-Service**:
 - `agent/` **tidak** dideploy ke Vercel karena merupakan aplikasi utilitas desktop lokal (`127.0.0.1:47200`) yang berjalan di komputer pengguna.
 
 ### Cara Kerja Website Vercel + Local Diagnostic Agent
-1. Pengguna membuka website FixIt HTTPS di Vercel. Frontend berkomunikasi ke backend produksi melalui path relatif `/api` (`VITE_API_BASE_URL=/api`).
-2. Browser di komputer pengguna menghubungi Agent lokal langsung pada `http://127.0.0.1:47200` (server Vercel **tidak pernah** mencoba mengakses `127.0.0.1` pengguna).
-3. Browser melakukan preflight **CORS + Private Network Access** (`targetAddressSpace: "loopback"`). Agent memverifikasi header `Host` dan `Origin` sebelum mengizinkan akses.
-4. Setelah pengguna memasukkan Kode Pairing 6 karakter dan mencentang persetujuan, website menerima snapshot hardware (`/system-info` & SSE `/api/v1/stream`) lalu mengirimkannya ke `/api/diagnose/telemetry` di backend Vercel untuk dievaluasi oleh mesin **Forward Chaining**.
 
-### Menjalankan & Memverifikasi Agent Lokal untuk Website Vercel
+```text
++-------------------------------------------------------------------+
+| Komputer Pengguna (Windows / Linux / macOS)                       |
+|                                                                   |
+|  [Browser: https://fixit-ten-orcin.vercel.app]                    |
+|     |                                        |                    |
+|     | 1. HTTPS /api/*                        | 2. HTTP + PNA/CORS |
+|     |    (Diagnose & History)                |    (Loopback only) |
+|     v                                        v                    |
+|  [Vercel Cloud Multi-Service]     [FixIt Diagnostic Agent]        |
+|   - Frontend: Vite SPA (/)         - Bind eksklusif:              |
+|   - Backend:  FastAPI (/api/*)       http://127.0.0.1:47200       |
+|   - Engine:   Forward Chaining     - Pairing TTL: 10 menit        |
+|               (R01 - R19)          - Session TTL: 30 menit        |
++-------------------------------------------------------------------+
+```
+
+1. Pengguna membuka website FixIt HTTPS di Vercel (`https://fixit-ten-orcin.vercel.app`). Frontend berkomunikasi ke backend produksi melalui path relatif `/api` (`VITE_API_BASE_URL=/api`).
+2. Browser di komputer pengguna menghubungi Agent lokal langsung pada `http://127.0.0.1:47200` (server Vercel **tidak pernah** mencoba mengakses `127.0.0.1` pengguna).
+3. Browser melakukan preflight **CORS + Private Network Access** (`targetAddressSpace: "loopback"`). Agent memverifikasi header `Host` (anti-DNS-rebinding) dan `Origin` sebelum mengizinkan akses.
+4. Setelah pengguna memasukkan Kode Pairing 6 karakter (berlaku 10 menit) dan mencentang persetujuan, website memperoleh token sesi in-memory (berlaku 30 menit), menerima snapshot hardware (`/system-info` & SSE `/api/v1/stream`), dapat menjalankan pemeriksaan baca-saja (`POST /diagnostics`), lalu mengirimkan telemetri ke `/api/diagnose/telemetry` di backend Vercel untuk dievaluasi oleh mesin **Forward Chaining**.
+
+### Menjalankan, Menghentikan, & Memverifikasi Agent Lokal
 1. **Jalankan Agent** di Windows (melalui `FixIt-Diagnostic-Agent.exe` atau sumber Python):
    ```bat
    python -m agent.main
    ```
-   Jika website Vercel Anda menggunakan **custom domain** (di luar pola `fix*.vercel.app`), daftarkan origin-nya saat menjalankan Agent:
+   Tunggu hingga jendela konsol menampilkan `Status : BERJALAN · Terverifikasi Listening` (Agent memverifikasi `GET http://127.0.0.1:47200/health` terlebih dahulu sebelum menampilkan banner siap). Log operasional aman tersimpan di `%LOCALAPPDATA%\FixItDiagnosticAgent\agent.log` (Windows) atau `~/.fixit-agent/agent.log` (Linux/macOS) tanpa mencatat kode pairing atau token sesi.
+   Jika website Vercel Anda menggunakan **custom domain** (di luar `https://fixit-ten-orcin.vercel.app` atau pola `fix*.vercel.app`), daftarkan origin-nya saat menjalankan Agent:
    ```bat
    FixIt-Diagnostic-Agent.exe --allowed-origin https://domain-anda.com
    ```
@@ -160,12 +179,21 @@ Konfigurasi `vercel.json` menggunakan arsitektur **Vercel Multi-Service**:
    Invoke-RestMethod http://127.0.0.1:47200/health
    ```
    Pastikan `TcpTestSucceeded : True` dan endpoint `/health` mengembalikan `"status": "ok"`.
+3. **Menghentikan Agent dengan Aman**:
+   - Tekan `Ctrl+C` pada jendela terminal/konsol Agent (atau tutup jendela Agent), atau dari PowerShell:
+   ```powershell
+   Stop-Process -Name "FixIt-Diagnostic-Agent" -ErrorAction SilentlyContinue
+   ```
 
-### Troubleshooting Port 47200 & Izin Browser
-- **`TcpTestSucceeded : False`**: Agent belum berjalan atau jendela konsolnya sudah ditutup. Jalankan ulang `FixIt-Diagnostic-Agent.exe` atau `python -m agent.main`.
-- **Konflik Port 47200**: Jika muncul pesan bahwa port `47200` sudah digunakan, periksa prosesnya via `netstat -ano | findstr :47200` lalu hentikan proses lama atau jalankan pada port alternatif `--port 47201` (untuk pengujian lokal).
-- **Browser HTTPS Memblokir Localhost (Chrome/Edge)**: Saat mengakses `http://127.0.0.1:47200` dari halaman HTTPS Vercel, izinkan prompt **Local Network Access / Loopback** pada browser bila muncul. Pastikan origin website Anda diizinkan oleh Agent.
-- **Peringatan Windows SmartScreen (Executable Belum Ditandatangani)**: `FixIt-Diagnostic-Agent.exe` yang dibangun dengan PyInstaller belum memiliki sertifikat *code-signing* komersial. Jika Windows Defender SmartScreen menampilkan peringatan *Unknown publisher*, verifikasi hash SHA-256 pada berkas `SHA256SUMS.txt` dari GitHub Releases sebelum memilih *More info → Run anyway*.
+### Troubleshooting Error Umum
+| Gejala / Pesan Error | Penyebab Kemungkinan | Solusi |
+| :--- | :--- | :--- |
+| `TcpTestSucceeded : False` atau `Agent Tidak Berjalan` | Agent belum dijalankan, sudah ditutup, atau gagal startup | Jalankan ulang `FixIt-Diagnostic-Agent.exe` / `python -m agent.main`, periksa `%LOCALAPPDATA%\FixItDiagnosticAgent\agent.log` |
+| `[GAGAL] Port 127.0.0.1:47200 sudah digunakan` | Ada instance FixIt Agent lain atau aplikasi lain di port `47200` | Cek `netstat -ano \| findstr :47200`, hentikan proses lama, atau gunakan `--port 47201` untuk pengujian lokal |
+| `403 Origin tidak diizinkan` atau diblokir browser HTTPS | Domain website belum masuk allowlist CORS atau prompt Local Network Access ditolak | Izinkan akses Local Network / Loopback di browser, atau jalankan `--allowed-origin https://domain-anda` |
+| `410 Kode pairing sudah kedaluwarsa` | Kode pairing idle melebihi masa berlaku 10 menit | Baca kode pairing terbaru pada konsol Agent lalu kirim ulang |
+| `401 Sesi belum terhubung atau token tidak valid` | Agent di-restart atau token sesi 30 menit telah berakhir | Klik **Hubungkan Ulang** dan masukkan Kode Pairing aktif dari konsol Agent |
+| Peringatan Windows SmartScreen *Unknown publisher* | `.exe` PyInstaller belum memiliki sertifikat *code-signing* komersial | Cocokkan SHA-256 dengan `SHA256SUMS.txt` di GitHub Releases lalu pilih *More info → Run anyway* |
 
 ### Catatan Produksi Vercel Lainnya
 - **Konfigurasi URL Produksi Frontend**: Biarkan `VITE_API_BASE_URL=/api` agar browser selalu memanggil backend multi-service pada domain Vercel yang sama (jangan gunakan URL `localhost` di produksi).
@@ -187,13 +215,14 @@ Konfigurasi `vercel.json` menggunakan arsitektur **Vercel Multi-Service**:
 | `GET` | `/api/tools?os_family=` | Panduan alat bantu diagnosis resmi per OS |
 | `GET` / `DELETE` | `/api/history` & `/api/history/{id}` | Manajemen riwayat diagnosis SQLite |
 
-### FixIt Diagnostic Agent Lokal (`http://127.0.0.1:47200/api/v1/*`)
+### FixIt Diagnostic Agent Lokal (`http://127.0.0.1:47200`)
 | Method | Endpoint | Autentikasi | Deskripsi |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/health` | Publik (lokal) | Status kesiapan Agent, versi, OS, dan status pairing |
-| `POST` | `/api/v1/pair` | Kode Pairing + Consent | Menghubungkan sesi web dan menerbitkan token sesi in-memory |
-| `GET` | `/api/v1/telemetry` | Bearer Token | Mengambil snapshot telemetri terbaru |
+| `GET` | `/health` & `/api/v1/health` | Publik (lokal) | Status kesiapan Agent, versi, OS, sisa TTL pairing, dan status pairing |
+| `POST` | `/api/v1/pair` | Kode Pairing + Consent | Menghubungkan sesi web dan menerbitkan token sesi in-memory (TTL 30 menit) |
+| `GET` | `/system-info` & `/api/v1/telemetry` | Bearer Token | Mengambil snapshot telemetri terbaru |
 | `GET` | `/api/v1/stream` | Bearer / Query Token | Aliran Server-Sent Events (SSE) setiap 2,5 detik |
+| `POST` | `/diagnostics` | Bearer Token | Menjalankan pemeriksaan diagnostik baca-saja tervalidasi (`system_snapshot`, dll.) |
 | `POST` | `/api/v1/scan` | Bearer Token | Memaksa pemindaian sensor terbaru sebelum dikirim ke backend |
 | `POST` | `/api/v1/disconnect` | Bearer Token | Memutus sesi dan menghapus token in-memory |
 

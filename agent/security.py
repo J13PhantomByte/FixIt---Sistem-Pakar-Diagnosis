@@ -13,6 +13,7 @@ from threading import Lock
 PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 DEFAULT_ALLOWED_ORIGINS = (
+    "https://fixit-ten-orcin.vercel.app",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
     "http://localhost:5173",
@@ -31,6 +32,9 @@ VERCEL_FIXIT_ORIGIN_PATTERNS = (
 _LOCAL_HOST_PATTERN = re.compile(r"^(?:127\.0\.0\.1|localhost)(?::(\d{1,5}))?$", re.IGNORECASE)
 
 _EXTRA_ALLOWED_ORIGINS: tuple[str, ...] = ()
+
+DEFAULT_PAIRING_TTL_SECONDS = 600.0   # 10 menit
+DEFAULT_SESSION_TTL_SECONDS = 1800.0  # 30 menit
 
 
 def set_extra_allowed_origins(origins: list[str] | tuple[str, ...]) -> None:
@@ -115,11 +119,19 @@ class LocalRateLimiter:
 
 
 class PairingSessionManager:
-    """Mengelola pairing code, persetujuan pengguna, dan token sesi in-memory."""
+    """Mengelola pairing code berbatas waktu, persetujuan pengguna, dan token sesi in-memory."""
 
-    def __init__(self, initial_pairing_code: str | None = None) -> None:
+    def __init__(
+        self,
+        initial_pairing_code: str | None = None,
+        pairing_ttl_seconds: float = DEFAULT_PAIRING_TTL_SECONDS,
+        session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
+    ) -> None:
         self._lock = Lock()
+        self._pairing_ttl_seconds = max(5.0, float(pairing_ttl_seconds))
+        self._session_ttl_seconds = max(5.0, float(session_ttl_seconds))
         self._pairing_code = (initial_pairing_code or generate_pairing_code()).strip().upper()
+        self._pairing_issued_at: float = time.monotonic()
         self._session_token: str | None = None
         self._consent_granted: bool = False
         self._paired_origin: str | None = None
@@ -131,9 +143,32 @@ class PairingSessionManager:
         with self._lock:
             return self._pairing_code
 
+    def get_pairing_expires_in(self) -> int:
+        with self._lock:
+            remaining = self._pairing_ttl_seconds - (time.monotonic() - self._pairing_issued_at)
+            return max(0, int(remaining))
+
+    def refresh_pairing_code_if_expired(self) -> str | None:
+        """Memutar kode pairing secara otomatis jika sudah kedaluwarsa (saat belum terhubung)."""
+        with self._lock:
+            now = time.monotonic()
+            if (now - self._pairing_issued_at) >= self._pairing_ttl_seconds and self._session_token is None:
+                self._pairing_code = generate_pairing_code()
+                self._pairing_issued_at = now
+                return self._pairing_code
+            return None
+
     def is_paired(self) -> bool:
         with self._lock:
-            return self._session_token is not None and self._consent_granted
+            if self._session_token is None or not self._consent_granted or self._paired_at is None:
+                return False
+            if (time.monotonic() - self._paired_at) >= self._session_ttl_seconds:
+                self._session_token = None
+                self._consent_granted = False
+                self._paired_origin = None
+                self._paired_at = None
+                return False
+            return True
 
     def pair(
         self,
@@ -141,7 +176,7 @@ class PairingSessionManager:
         consent_granted: bool,
         origin: str | None = None,
     ) -> tuple[bool, int, str, str | None]:
-        """Memverifikasi kode pairing dan persetujuan pengguna secara aman."""
+        """Memverifikasi kode pairing, masa berlaku kode, dan persetujuan pengguna."""
         if not consent_granted:
             return (
                 False,
@@ -158,6 +193,16 @@ class PairingSessionManager:
                     False,
                     429,
                     "Terlalu banyak percobaan kode pairing gagal. Tunggu 60 detik sebelum mencoba lagi.",
+                    None,
+                )
+
+            if (now - self._pairing_issued_at) >= self._pairing_ttl_seconds:
+                self._pairing_code = generate_pairing_code()
+                self._pairing_issued_at = now
+                return (
+                    False,
+                    410,
+                    "Kode pairing sudah kedaluwarsa. Gunakan kode pairing terbaru yang tampil pada jendela FixIt Agent.",
                     None,
                 )
 
@@ -178,7 +223,13 @@ class PairingSessionManager:
         if not token:
             return False
         with self._lock:
-            if not self._session_token or not self._consent_granted:
+            if not self._session_token or not self._consent_granted or self._paired_at is None:
+                return False
+            if (time.monotonic() - self._paired_at) >= self._session_ttl_seconds:
+                self._session_token = None
+                self._consent_granted = False
+                self._paired_origin = None
+                self._paired_at = None
                 return False
             return hmac.compare_digest(token.strip(), self._session_token)
 
@@ -190,3 +241,4 @@ class PairingSessionManager:
             self._paired_at = None
             if regenerate_code:
                 self._pairing_code = generate_pairing_code()
+                self._pairing_issued_at = time.monotonic()

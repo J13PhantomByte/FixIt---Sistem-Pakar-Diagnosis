@@ -142,6 +142,10 @@ function normalizeHealthPayload(raw: Record<string, unknown>): AgentHealthRespon
     os_family: osFamily,
     paired: raw.paired === true,
     requires_pairing: raw.requires_pairing !== false,
+    pairing_expires_in_seconds:
+      typeof raw.pairing_expires_in_seconds === 'number'
+        ? raw.pairing_expires_in_seconds
+        : undefined,
     read_only: raw.read_only !== false,
   };
 }
@@ -180,6 +184,7 @@ export async function pairWithAgent(params: {
   connected: boolean;
   message: string;
   session_token: string;
+  expires_in_seconds?: number;
   agent_version: string;
   os_family: string;
 }> {
@@ -255,6 +260,52 @@ export async function triggerAgentScan(
     },
     6000,
   );
+}
+
+export type AgentDiagnosticOperation =
+  | 'system_snapshot'
+  | 'cpu_memory_check'
+  | 'storage_health_check'
+  | 'network_connectivity_check'
+  | 'battery_power_check';
+
+export async function runAgentDiagnostics(
+  sessionToken: string,
+  operation: AgentDiagnosticOperation = 'system_snapshot',
+  baseUrl = DEFAULT_AGENT_BASE_URL,
+): Promise<{
+  operation: string;
+  status: string;
+  read_only: boolean;
+  summary: string;
+  snapshot: HardwareSnapshot;
+}> {
+  try {
+    return await requestAgentJson(
+      baseUrl,
+      '/diagnostics',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({operation}),
+      },
+      6000,
+    );
+  } catch (err) {
+    if (err instanceof AgentClientError && err.status === 404) {
+      const legacy = await triggerAgentScan(sessionToken, baseUrl);
+      return {
+        operation,
+        status: 'completed',
+        read_only: true,
+        summary: 'Pemindaian telemetri selesai.',
+        snapshot: legacy.snapshot,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function disconnectAgentSession(

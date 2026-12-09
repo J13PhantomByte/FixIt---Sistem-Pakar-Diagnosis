@@ -9,7 +9,9 @@ export type AgentLifecycleState =
   | 'not_running'
   | 'connection_failed'
   | 'permission_required'
+  | 'pairing_required'
   | 'connecting'
+  | 'pairing_successful'
   | 'connected'
   | 'scanning'
   | 'disconnected'
@@ -217,6 +219,7 @@ export interface AgentHealthResponse {
   os_family: OsFamily | 'unknown';
   paired: boolean;
   requires_pairing: boolean;
+  pairing_expires_in_seconds?: number;
   read_only: boolean;
 }
 

@@ -8,8 +8,8 @@ import {
   disconnectAgentSession,
   fetchAgentTelemetry,
   pairWithAgent,
+  runAgentDiagnostics,
   subscribeAgentTelemetryStream,
-  triggerAgentScan,
 } from '../services/agentClient';
 import {ApiError, diagnoseTelemetry, fetchAgentReleases, isSafeHttpsUrl} from '../services/api';
 import type {
@@ -59,7 +59,11 @@ function getLifecycleLabel(state: AgentLifecycleState): {text: string; colorClas
     case 'checking':
       return {text: 'Memeriksa Agent...', colorClass: 'text-[#22D3EE]'};
     case 'permission_required':
-      return {text: 'Izin / Pairing Diperlukan (Agent Siap)', colorClass: 'text-[#FBBF24]'};
+      return {text: 'Izin Diperlukan', colorClass: 'text-[#FBBF24]'};
+    case 'pairing_required':
+      return {text: 'Pairing Diperlukan (Agent Siap)', colorClass: 'text-[#FBBF24]'};
+    case 'pairing_successful':
+      return {text: 'Pairing Berhasil', colorClass: 'text-[#34D399]'};
     case 'connected':
       return {text: 'Agent Terhubung (Read-Only)', colorClass: 'text-[#34D399]'};
     case 'connecting':
@@ -163,27 +167,32 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
       const health = await checkAgentHealth(DEFAULT_AGENT_BASE_URL);
       setAgentHealth(health);
       setConnectionMessage(
-        `Agent lokal v${health.agent_version} terdeteksi siap pada 127.0.0.1:47200 (${health.os_family}). Masukkan Kode Pairing & setujui izin untuk melanjutkan.`,
+        `Agent lokal v${health.agent_version} terdeteksi siap pada 127.0.0.1:47200 (${health.os_family}). Masukkan Kode Pairing & setujui izin telemetri untuk melanjutkan.`,
       );
       if (!sessionTokenRef.current) {
-        setLifecycle('permission_required');
+        setLifecycle('pairing_required');
       }
     } catch (err) {
       setAgentHealth(null);
       setSessionToken(null);
       setTelemetry(null);
       if (err instanceof AgentClientError) {
-        const isFailure = err.reason !== 'unreachable';
-        setLifecycle(isFailure ? 'connection_failed' : 'not_running');
         if (err.reason === 'forbidden') {
+          setLifecycle('permission_required');
           setConnectionError(
-            `${err.message} Jalankan Agent dengan origin website ini (${window.location.origin}).`,
+            `${err.message} Jalankan Agent dengan origin website ini (${window.location.origin}) dan izinkan akses jaringan lokal pada browser.`,
           );
           setConnectionMessage(null);
-        } else if (err.reason === 'timeout') {
+        } else if (
+          err.reason === 'timeout' ||
+          err.reason === 'http_error' ||
+          err.reason === 'rate_limited'
+        ) {
+          setLifecycle('connection_failed');
           setConnectionError(err.message);
           setConnectionMessage(null);
         } else {
+          setLifecycle('not_running');
           setConnectionMessage(err.message);
         }
       } else {
@@ -213,6 +222,9 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
       .then((initialSnap) => {
         if (!cancelled) {
           setTelemetry(initialSnap);
+          setLifecycle((prev) =>
+            prev === 'scanning' || prev === 'scan_completed' ? prev : 'connected',
+          );
         }
       })
       .catch(() => {
@@ -254,10 +266,12 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
     setConnectionMessage(null);
 
     if (!pairingCode.trim()) {
+      setLifecycle(agentHealth ? 'pairing_required' : 'not_running');
       setConnectionError('Masukkan Kode Pairing yang tampil di jendela FixIt Diagnostic Agent.');
       return;
     }
     if (!consentGranted) {
+      setLifecycle(agentHealth ? 'permission_required' : 'not_running');
       setConnectionError('Centang kotak persetujuan terlebih dahulu sebelum menghubungkan Agent.');
       return;
     }
@@ -269,11 +283,11 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
         consentGranted: true,
       });
       setSessionToken(res.session_token);
-      setLifecycle('connected');
+      setLifecycle('pairing_successful');
       setConnectionMessage(res.message);
       setPairingCode('');
     } catch (err) {
-      setLifecycle(agentHealth ? 'permission_required' : 'connection_failed');
+      setLifecycle(agentHealth ? 'pairing_required' : 'connection_failed');
       setConnectionError(
         err instanceof AgentClientError
           ? err.message
@@ -315,7 +329,7 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
     setScanProgressMsg('1/3 Mengambil snapshot sensor perangkat keras terbaru dari Agent...');
 
     try {
-      const scanData = await triggerAgentScan(sessionToken);
+      const scanData = await runAgentDiagnostics(sessionToken, 'system_snapshot');
       setTelemetry(scanData.snapshot);
       setScanProgressMsg('2/3 Mengirim telemetri ke backend FastAPI dan memetakan fakta gejala...');
 
@@ -442,7 +456,9 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
           </div>
         ) : null}
 
-        {lifecycle === 'not_running' || lifecycle === 'connection_failed' ? (
+        {lifecycle === 'not_running' ||
+        lifecycle === 'connection_failed' ||
+        lifecycle === 'permission_required' ? (
           <div className="mt-4 space-y-3 rounded-lg border border-[#FBBF24]/40 bg-[#0A1120] p-4 text-xs leading-relaxed text-[#CBD5E1]">
             <p className="font-semibold text-[#FBBF24]">
               Mengapa Agent lokal belum terhubung dari browser ini?

@@ -27,6 +27,7 @@ def _parse_origins(raw: str | None) -> tuple[str, ...]:
         return origins or ("http://localhost:3000",)
 
     defaults: list[str] = [
+        "https://fixit-ten-orcin.vercel.app",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:5173",

@@ -9,8 +9,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from agent.collectors.collector import HardwareCollector, detect_os_family
+from agent.collectors.collector import (
+    HardwareCollector,
+    detect_os_family,
+    run_validated_diagnostic_operation,
+)
 from agent.security import (
+    DEFAULT_SESSION_TTL_SECONDS,
     LocalRateLimiter,
     PairingSessionManager,
     is_local_host_header,
@@ -159,6 +164,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     "os_family": detect_os_family(),
                     "paired": self.server.session_manager.is_paired(),
                     "requires_pairing": True,
+                    "pairing_expires_in_seconds": self.server.session_manager.get_pairing_expires_in(),
                     "read_only": True,
                 },
             )
@@ -174,6 +180,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     "os_family": detect_os_family(),
                     "paired": self.server.session_manager.is_paired(),
                     "requires_pairing": True,
+                    "pairing_expires_in_seconds": self.server.session_manager.get_pairing_expires_in(),
                     "read_only": True,
                 },
             )
@@ -253,6 +260,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     "connected": True,
                     "message": message,
                     "session_token": token,
+                    "expires_in_seconds": int(DEFAULT_SESSION_TTL_SECONDS),
                     "agent_version": AGENT_VERSION,
                     "os_family": detect_os_family(),
                 },
@@ -266,6 +274,18 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.UNAUTHORIZED,
                 {"detail": "Sesi belum terhubung atau token tidak valid."},
             )
+            return
+
+        if path == "/diagnostics":
+            ok, body_or_err = self._read_json_body()
+            if not ok:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"detail": body_or_err})
+                return
+            assert isinstance(body_or_err, dict)
+            op_ok, op_status, op_payload = run_validated_diagnostic_operation(
+                self.server.collector, body_or_err
+            )
+            self._send_json(op_status if not op_ok else HTTPStatus.OK, op_payload)
             return
 
         if path == "/api/v1/scan":

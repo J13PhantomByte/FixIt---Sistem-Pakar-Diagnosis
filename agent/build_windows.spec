@@ -6,7 +6,13 @@ from PyInstaller.utils.hooks import collect_submodules
 hidden_imports = (
     collect_submodules("uvicorn")
     + collect_submodules("fastapi")
+    + collect_submodules("starlette")
     + collect_submodules("pydantic")
+    + collect_submodules("pydantic_core")
+    + collect_submodules("anyio")
+    + collect_submodules("h11")
+    + collect_submodules("sniffio")
+    + collect_submodules("psutil")
     + collect_submodules("agent")
 )
 

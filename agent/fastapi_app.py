@@ -6,12 +6,17 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from agent.collectors.collector import HardwareCollector, detect_os_family
+from agent.collectors.collector import (
+    HardwareCollector,
+    detect_os_family,
+    run_validated_diagnostic_operation,
+)
 from agent.security import (
+    DEFAULT_SESSION_TTL_SECONDS,
     LocalRateLimiter,
     PairingSessionManager,
     is_local_host_header,
@@ -114,6 +119,7 @@ def create_agent_fastapi_app(
             "os_family": detect_os_family(),
             "paired": session_manager.is_paired(),
             "requires_pairing": True,
+            "pairing_expires_in_seconds": session_manager.get_pairing_expires_in(),
             "read_only": True,
         }
 
@@ -126,6 +132,7 @@ def create_agent_fastapi_app(
             "os_family": detect_os_family(),
             "paired": session_manager.is_paired(),
             "requires_pairing": True,
+            "pairing_expires_in_seconds": session_manager.get_pairing_expires_in(),
             "read_only": True,
         }
 
@@ -143,6 +150,7 @@ def create_agent_fastapi_app(
             "connected": True,
             "message": message,
             "session_token": token,
+            "expires_in_seconds": int(DEFAULT_SESSION_TTL_SECONDS),
             "agent_version": AGENT_VERSION,
             "os_family": detect_os_family(),
         }
@@ -174,6 +182,18 @@ def create_agent_fastapi_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
+
+    @app.post("/diagnostics")
+    def run_diagnostics(
+        payload: dict[str, object] = Body(default_factory=dict),
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        _require_token(authorization, token)
+        op_ok, op_status, op_payload = run_validated_diagnostic_operation(collector, payload)
+        if not op_ok:
+            raise HTTPException(status_code=op_status, detail=op_payload.get("detail"))
+        return op_payload
 
     @app.post("/api/v1/scan")
     def scan(

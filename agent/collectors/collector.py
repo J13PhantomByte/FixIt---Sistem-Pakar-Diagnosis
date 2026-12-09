@@ -460,3 +460,80 @@ class HardwareCollector:
             architecture=platform.machine() or "unknown",
             uptime_seconds=uptime_seconds,
         )
+
+
+SUPPORTED_DIAGNOSTIC_OPERATIONS = frozenset(
+    {
+        "system_snapshot",
+        "cpu_memory_check",
+        "storage_health_check",
+        "network_connectivity_check",
+        "battery_power_check",
+    }
+)
+
+
+def run_validated_diagnostic_operation(
+    collector: HardwareCollector,
+    payload: dict[str, object],
+) -> tuple[bool, int, dict[str, object]]:
+    """Menjalankan operasi diagnostik read-only tervalidasi (tanpa eksekusi shell)."""
+    unknown_keys = sorted(k for k in payload.keys() if k != "operation")
+    if unknown_keys:
+        return (
+            False,
+            422,
+            {
+                "detail": (
+                    "Parameter tidak diizinkan pada endpoint diagnostik: "
+                    + ", ".join(unknown_keys)
+                )
+            },
+        )
+
+    operation = payload.get("operation", "system_snapshot")
+    if not isinstance(operation, str) or operation not in SUPPORTED_DIAGNOSTIC_OPERATIONS:
+        return (
+            False,
+            422,
+            {
+                "detail": (
+                    "Operasi diagnostik tidak didukung. Pilihan valid: "
+                    + ", ".join(sorted(SUPPORTED_DIAGNOSTIC_OPERATIONS))
+                )
+            },
+        )
+
+    snapshot = collector.collect(force_refresh=True).to_dict()
+    findings: list[dict[str, object]] = []
+
+    if operation in {"system_snapshot", "cpu_memory_check"}:
+        findings.append({"component": "cpu", "status": snapshot["cpu"]["status"], "data": snapshot["cpu"]})
+        findings.append({"component": "ram", "status": snapshot["ram"]["status"], "data": snapshot["ram"]})
+    if operation in {"system_snapshot", "storage_health_check"}:
+        findings.append(
+            {"component": "storage", "status": snapshot["storage"]["status"], "data": snapshot["storage"]}
+        )
+    if operation in {"system_snapshot", "network_connectivity_check"}:
+        findings.append(
+            {"component": "network", "status": snapshot["network"]["status"], "data": snapshot["network"]}
+        )
+    if operation in {"system_snapshot", "battery_power_check"}:
+        findings.append(
+            {"component": "battery", "status": snapshot["battery"]["status"], "data": snapshot["battery"]}
+        )
+    if operation == "system_snapshot":
+        findings.append({"component": "gpu", "status": snapshot["gpu"]["status"], "data": snapshot["gpu"]})
+
+    return (
+        True,
+        200,
+        {
+            "operation": operation,
+            "status": "completed",
+            "read_only": True,
+            "summary": f"Pemeriksaan diagnostik '{operation}' selesai dalam mode baca-saja.",
+            "findings": findings,
+            "snapshot": snapshot,
+        },
+    )

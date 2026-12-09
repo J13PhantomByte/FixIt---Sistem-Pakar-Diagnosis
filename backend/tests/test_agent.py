@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -471,6 +473,145 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_09_pairing_and_session_ttl_expiration(self) -> None:
+        mgr = PairingSessionManager(
+            initial_pairing_code="TTL123",
+            pairing_ttl_seconds=5.0,
+            session_ttl_seconds=5.0,
+        )
+        self.assertGreater(mgr.get_pairing_expires_in(), 0)
+
+        # Simulasikan kode pairing kedaluwarsa -> harus ditolak 410 & kode berputar otomatis
+        mgr._pairing_issued_at -= 10.0  # noqa: SLF001
+        ok, code, _, token = mgr.pair("TTL123", consent_granted=True, origin="https://fixit-ten-orcin.vercel.app")
+        self.assertFalse(ok)
+        self.assertEqual(code, 410)
+        self.assertIsNone(token)
+        self.assertNotEqual(mgr.pairing_code, "TTL123")
+
+        # Simulasikan rotasi idle eksplisit
+        old_code = mgr.pairing_code
+        mgr._pairing_issued_at -= 10.0  # noqa: SLF001
+        rotated = mgr.refresh_pairing_code_if_expired()
+        self.assertIsNotNone(rotated)
+        self.assertNotEqual(rotated, old_code)
+
+        # Pairing sukses dengan kode baru, lalu simulasikan sesi kedaluwarsa
+        ok, code, _, active_token = mgr.pair(
+            mgr.pairing_code,
+            consent_granted=True,
+            origin="https://fixit-ten-orcin.vercel.app",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(code, 200)
+        self.assertIsNotNone(active_token)
+        self.assertTrue(mgr.is_paired())
+        self.assertTrue(mgr.validate_token(active_token))
+
+        mgr._paired_at -= 10.0  # noqa: SLF001
+        self.assertFalse(mgr.is_paired())
+        self.assertFalse(mgr.validate_token(active_token))
+
+    def test_10_diagnostics_endpoint_and_production_vercel_origin(self) -> None:
+        collector = HardwareCollector(min_interval_seconds=0.1)
+        sessions = PairingSessionManager(initial_pairing_code="DIAG47")
+        server = AgentHttpServer(("127.0.0.1", 0), collector, sessions)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        prod_origin = "https://fixit-ten-orcin.vercel.app"
+
+        try:
+            code, health = _http_request(f"{base}/health", headers={"Origin": prod_origin})
+            self.assertEqual(code, 200)
+            self.assertIn("pairing_expires_in_seconds", health)
+
+            # POST /diagnostics tanpa token ditolak 401
+            code, _ = _http_request(
+                f"{base}/diagnostics",
+                method="POST",
+                body={"operation": "system_snapshot"},
+                headers={"Origin": prod_origin},
+            )
+            self.assertEqual(code, 401)
+
+            # Pair dengan origin produksi Vercel resmi
+            code, paired = _http_request(
+                f"{base}/api/v1/pair",
+                method="POST",
+                body={"pairing_code": "DIAG47", "consent_granted": True},
+                headers={"Origin": prod_origin},
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("expires_in_seconds", paired)
+            token = paired["session_token"]
+
+            # Operasi valid diterima
+            code, diag_ok = _http_request(
+                f"{base}/diagnostics",
+                method="POST",
+                body={"operation": "cpu_memory_check"},
+                headers={"Authorization": f"Bearer {token}", "Origin": prod_origin},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(diag_ok["status"], "completed")
+            self.assertTrue(diag_ok["read_only"])
+            self.assertEqual([f["component"] for f in diag_ok["findings"]], ["cpu", "ram"])
+
+            # Parameter liar / perintah shell ditolak 422
+            code, _ = _http_request(
+                f"{base}/diagnostics",
+                method="POST",
+                body={"command": "whoami"},
+                headers={"Authorization": f"Bearer {token}", "Origin": prod_origin},
+            )
+            self.assertEqual(code, 422)
+
+            code, _ = _http_request(
+                f"{base}/diagnostics",
+                method="POST",
+                body={"operation": "arbitrary_shell"},
+                headers={"Authorization": f"Bearer {token}", "Origin": prod_origin},
+            )
+            self.assertEqual(code, 422)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_11_agent_direct_script_invocation_and_health_verification(self) -> None:
+        from agent.main import verify_local_health
+
+        repo_root = Path(__file__).resolve().parents[2]
+        proc = subprocess.run(
+            [sys.executable, "agent/main.py", "--self-check"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        snap = json.loads(proc.stdout)
+        self.assertIn("system", snap)
+        self.assertIn("ram", snap)
+
+        collector = HardwareCollector(min_interval_seconds=0.1)
+        sessions = PairingSessionManager(initial_pairing_code="HLTH01")
+        server = AgentHttpServer(("127.0.0.1", 0), collector, sessions)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            ok, err = verify_local_health("127.0.0.1", port, timeout_seconds=3.0)
+            self.assertTrue(ok, msg=err)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        ok_closed, _ = verify_local_health("127.0.0.1", port, timeout_seconds=0.6)
+        self.assertFalse(ok_closed)
 
 
 if __name__ == "__main__":
