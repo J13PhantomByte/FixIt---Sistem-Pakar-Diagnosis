@@ -63,17 +63,21 @@ fixit/
 
 ## Panduan Menjalankan di Windows 10/11 (Tanpa Docker)
 
+Prasyarat yang direkomendasikan:
+- **Python 3.15** (atau `>=3.11,<3.16`; seluruh dependensi pada `requirements.txt` telah diselaraskan ke versi dengan wheel biner Windows `cp315`/`abi3` sehingga tidak memerlukan kompilasi Rust/C lokal).
+- **Node.js 22 LTS** (atau `>=20.19.0`) & **npm 10+**.
+
 ### 1. Menjalankan Website & Backend FixIt
 ```bat
 copy .env.example .env
-python -m venv .venv
+py -3.15 -m venv .venv
 .venv\Scripts\activate
 pip install -r backend\requirements.txt
 uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 Pada terminal kedua:
 ```bat
-npm install
+npm ci
 npm run dev
 ```
 Buka `http://localhost:3000`.
@@ -90,7 +94,7 @@ python -m agent.main --self-check
 ```
 
 ### 3. Membangun Executable Windows (`.exe`) Secara Lokal atau via GitHub Actions
-Karena kompilasi biner Windows PE memerlukan lingkungan Windows, `.exe` dibangun pada sistem Windows menggunakan PyInstaller dan Inno Setup:
+Karena kompilasi biner Windows PE memerlukan lingkungan Windows, `.exe` dibangun pada sistem Windows menggunakan PyInstaller (`6.22.3`) dan Inno Setup:
 
 1. **Build Lokal di Windows 10/11**:
    ```bat
@@ -106,11 +110,21 @@ Karena kompilasi biner Windows PE memerlukan lingkungan Windows, `.exe` dibangun
    git tag v1.0.0
    git push origin v1.0.0
    ```
-   Workflow `.github/workflows/release-agent.yml` akan otomatis menguji kode, mem-build `FixIt-Diagnostic-Agent.exe` & `FixIt-Diagnostic-Agent-Setup.exe` di runner `windows-latest`, membuat `SHA256SUMS.txt`, dan mempublikasikan asetnya ke halaman GitHub Releases sehingga muncul langsung di halaman **Agent PC** pada web FixIt.
+   Workflow `.github/workflows/release-agent.yml` akan otomatis menguji kode di **Python 3.15 (`windows-latest`)** dengan `ruff` dan `pytest`, mem-build `FixIt-Diagnostic-Agent.exe` & `FixIt-Diagnostic-Agent-Setup.exe`, membuat `SHA256SUMS.txt`, dan mempublikasikan asetnya ke GitHub Releases.
 
-### 4. Menjalankan Pengujian Otomatis
+### 4. Pengujian & Quality Checks
 ```bash
+# Backend & Agent tests + Ruff lint (dengan Python 3.15 + requirements terpasang)
+ruff check .
+python -m pytest backend/tests/test_diagnosis.py backend/tests/test_agent.py -v
+
+# Alternatif stdlib Python tanpa pytest
 python -m unittest backend/tests/test_diagnosis.py backend/tests/test_agent.py -v
+
+# Frontend TypeScript, oxlint, ESLint, Prettier, dan production build
+npm run lint
+npm run format:check
+npm run build
 ```
 
 ## Dokumentasi Endpoint API

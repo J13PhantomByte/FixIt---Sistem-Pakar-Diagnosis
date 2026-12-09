@@ -121,7 +121,7 @@ def diagnose(payload: DiagnosisRequest) -> dict[str, object]:
     return result
 
 
-@router.post("/diagnose/telemetry")
+@router.post("/diagnose/telemetry", response_model=DiagnosisResponse)
 def diagnose_telemetry(payload: TelemetryDiagnosisRequest) -> dict[str, object]:
     telemetry_dict = payload.telemetry.model_dump()
     result = diagnose_from_telemetry(telemetry_dict)

@@ -109,9 +109,7 @@ export function DiagnosisPage({
     }
 
     if (selectedIds.length > MAX_SYMPTOMS_LIMIT) {
-      setValidationError(
-        `Jumlah gejala melebihi batas maksimum (${MAX_SYMPTOMS_LIMIT} gejala).`,
-      );
+      setValidationError(`Jumlah gejala melebihi batas maksimum (${MAX_SYMPTOMS_LIMIT} gejala).`);
       return;
     }
 
@@ -157,11 +155,7 @@ export function DiagnosisPage({
         <h2 id="category-filter-heading" className="text-sm font-semibold text-[#F1F5F9]">
           1. Pilih Kategori Masalah
         </h2>
-        <div
-          role="group"
-          aria-label="Filter kategori gejala"
-          className="flex flex-wrap gap-2"
-        >
+        <div role="group" aria-label="Filter kategori gejala" className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => onSelectCategory(null)}
@@ -200,9 +194,7 @@ export function DiagnosisPage({
         <div className="flex flex-col gap-4 rounded-xl border border-[#263859] bg-[#111C33] p-5 sm:p-6">
           <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#263859] pb-4">
             <div>
-              <h2 className="text-base font-bold text-[#F8FAFC]">
-                2. Pilih Gejala yang Dialami
-              </h2>
+              <h2 className="text-base font-bold text-[#F8FAFC]">2. Pilih Gejala yang Dialami</h2>
               <p className="mt-1 text-xs text-[#94A3B8]">
                 Centang seluruh gejala yang sesuai agar aturan Forward Chaining memberikan hasil
                 seakurat mungkin.
@@ -269,13 +261,8 @@ export function DiagnosisPage({
               ))}
             </div>
           ) : symptomsError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-[#FB7185]/40 bg-[#0A1120] p-5"
-            >
-              <p className="text-sm font-semibold text-[#FB7185]">
-                Gagal memuat daftar gejala
-              </p>
+            <div role="alert" className="rounded-lg border border-[#FB7185]/40 bg-[#0A1120] p-5">
+              <p className="text-sm font-semibold text-[#FB7185]">Gagal memuat daftar gejala</p>
               <p className="mt-1 text-sm text-[#CBD5E1]">{symptomsError}</p>
               <button
                 type="button"

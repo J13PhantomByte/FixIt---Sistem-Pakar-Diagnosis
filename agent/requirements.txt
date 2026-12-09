@@ -1,5 +1,6 @@
-psutil==6.1.0
-fastapi==0.115.6
-uvicorn[standard]==0.32.1
-pydantic==2.10.3
-pyinstaller==6.11.1
+psutil==7.2.2
+fastapi==0.166.0
+starlette==1.10.0
+uvicorn[standard]==0.56.0
+pydantic==2.14.4
+pyinstaller==6.22.3

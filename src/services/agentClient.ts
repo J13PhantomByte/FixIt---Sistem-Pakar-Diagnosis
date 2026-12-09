@@ -30,7 +30,7 @@ async function requestAgentJson<T>(
       ...init,
       headers: {
         'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
+        ...init?.headers,
       },
       signal: controller.signal,
     });
@@ -59,10 +59,7 @@ async function requestAgentJson<T>(
       throw err;
     }
     if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new AgentClientError(
-        'Waktu koneksi ke FixIt Diagnostic Agent lokal habis.',
-        408,
-      );
+      throw new AgentClientError('Waktu koneksi ke FixIt Diagnostic Agent lokal habis.', 408);
     }
     throw new AgentClientError(
       'FixIt Diagnostic Agent tidak terdeteksi berjalan di 127.0.0.1:47200.',

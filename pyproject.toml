@@ -1,0 +1,42 @@
+[project]
+name = "fixit-expert-system"
+version = "1.1.0"
+description = "FixIt - Rule-Based Computer Troubleshooting Expert System & Local Diagnostic Agent"
+requires-python = ">=3.11,<3.16"
+dependencies = [
+  "fastapi==0.166.0",
+  "starlette==1.10.0",
+  "uvicorn[standard]==0.56.0",
+  "pydantic==2.14.4",
+  "python-dotenv==1.2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==9.2.0",
+  "httpx==0.29.0",
+  "ruff==0.17.6",
+]
+agent = [
+  "psutil==7.2.2",
+  "pyinstaller==6.22.3",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["backend/tests"]
+python_files = ["test_*.py"]
+addopts = "-ra -q"
+
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+extend-exclude = [".venv*", "node_modules", "dist", "agent/build", "agent/dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

@@ -21,10 +21,7 @@ export function DiagnosisResultView({
   const [showTrace, setShowTrace] = useState(false);
 
   return (
-    <section
-      aria-label="Hasil diagnosis sistem pakar"
-      className="space-y-8"
-    >
+    <section aria-label="Hasil diagnosis sistem pakar" className="space-y-8">
       {/* Header status summary */}
       <div className="rounded-xl border border-[#263859] bg-[#111C33] p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -64,12 +61,8 @@ export function DiagnosisResultView({
                 </>
               ) : null}
             </div>
-            <h2 className="mt-2 text-2xl font-bold text-[#F8FAFC]">
-              Hasil Analisis Sistem Pakar
-            </h2>
-            <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">
-              {result.summary_message}
-            </p>
+            <h2 className="mt-2 text-2xl font-bold text-[#F8FAFC]">Hasil Analisis Sistem Pakar</h2>
+            <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">{result.summary_message}</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
@@ -167,7 +160,8 @@ export function DiagnosisResultView({
 
           {result.unknown_symptoms.length > 0 ? (
             <p className="mt-3 text-xs text-[#FBBF24]">
-              Catatan: Kode gejala tidak dikenal diabaikan oleh mesin ({result.unknown_symptoms.join(', ')}).
+              Catatan: Kode gejala tidak dikenal diabaikan oleh mesin (
+              {result.unknown_symptoms.join(', ')}).
             </p>
           ) : null}
         </div>
@@ -195,9 +189,7 @@ export function DiagnosisResultView({
                 {/* Metadata row - unboxed typography */}
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#263859] pb-4">
                   <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs text-[#94A3B8]">
-                    <span className="font-semibold text-[#22D3EE]">
-                      Aturan {rule.rule_id}
-                    </span>
+                    <span className="font-semibold text-[#22D3EE]">Aturan {rule.rule_id}</span>
                     <span aria-hidden="true">·</span>
                     <span>{rule.category_name}</span>
                     <span aria-hidden="true">·</span>
@@ -247,12 +239,8 @@ export function DiagnosisResultView({
                 {/* Reasoning & condition breakdown */}
                 <div className="mt-5 grid gap-4 lg:grid-cols-2">
                   <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-4">
-                    <h5 className="text-xs font-semibold text-[#22D3EE]">
-                      Alasan Hasil Diagnosis
-                    </h5>
-                    <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">
-                      {rule.reason}
-                    </p>
+                    <h5 className="text-xs font-semibold text-[#22D3EE]">Alasan Hasil Diagnosis</h5>
+                    <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">{rule.reason}</p>
                   </div>
 
                   <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-4">
@@ -315,8 +303,8 @@ export function DiagnosisResultView({
           <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">
             Mesin sistem pakar tidak memaksakan kesimpulan apabila gejala yang dipilih belum
             mencapai minimal 50% kondisi pada salah satu aturan basis pengetahuan. Silakan pilih
-            gejala tambahan yang paling menggambarkan kondisi perangkat Anda, atau periksa
-            panduan Alat Bantu Diagnosis untuk pemeriksaan perangkat keras langsung.
+            gejala tambahan yang paling menggambarkan kondisi perangkat Anda, atau periksa panduan
+            Alat Bantu Diagnosis untuk pemeriksaan perangkat keras langsung.
           </p>
         </div>
       )}
@@ -326,9 +314,7 @@ export function DiagnosisResultView({
         <h3 className="text-sm font-semibold text-[#F8FAFC]">
           Transparansi Perhitungan Kecocokan & Jejak Forward Chaining
         </h3>
-        <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">
-          {result.formula_explanation}
-        </p>
+        <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">{result.formula_explanation}</p>
 
         <div className="mt-4">
           <button

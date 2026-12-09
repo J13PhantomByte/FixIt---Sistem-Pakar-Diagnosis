@@ -155,10 +155,7 @@ export function LandingPage({
             ))}
           </div>
         ) : categoriesError ? (
-          <div
-            role="alert"
-            className="mt-8 rounded-xl border border-[#FB7185]/40 bg-[#111C33] p-6"
-          >
+          <div role="alert" className="mt-8 rounded-xl border border-[#FB7185]/40 bg-[#111C33] p-6">
             <p className="text-sm font-semibold text-[#FB7185]">
               Gagal memuat daftar kategori dari backend
             </p>

@@ -85,9 +85,7 @@ export function ForwardChainingDiagram({onStartDiagnosis}: ForwardChainingDiagra
                 onClick={() => setActiveId(item.id)}
                 aria-pressed={selected}
                 className={`min-h-[44px] sm:min-h-[34px] rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                  selected
-                    ? 'bg-[#182642] text-[#22D3EE]'
-                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  selected ? 'bg-[#182642] text-[#22D3EE]' : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                 }`}
               >
                 {item.label}
@@ -110,10 +108,7 @@ export function ForwardChainingDiagram({onStartDiagnosis}: ForwardChainingDiagra
           </div>
           <ul className="mt-3 space-y-2">
             {activeCase.conditions.map((cond) => (
-              <li
-                key={cond}
-                className="flex items-start gap-2.5 text-sm text-[#E2E8F0]"
-              >
+              <li key={cond} className="flex items-start gap-2.5 text-sm text-[#E2E8F0]">
                 <span
                   aria-hidden="true"
                   className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-sm bg-[#22D3EE]"
@@ -139,13 +134,9 @@ export function ForwardChainingDiagram({onStartDiagnosis}: ForwardChainingDiagra
             <span className="font-mono-tabular text-xs font-semibold text-[#34D399]">
               THEN (Kesimpulan Sistem Pakar)
             </span>
-            <span className="font-mono-tabular text-xs text-[#E2E8F0]">
-              Kecocokan 100.0%
-            </span>
+            <span className="font-mono-tabular text-xs text-[#E2E8F0]">Kecocokan 100.0%</span>
           </div>
-          <p className="mt-2 text-base font-semibold text-[#F8FAFC]">
-            {activeCase.conclusion}
-          </p>
+          <p className="mt-2 text-base font-semibold text-[#F8FAFC]">{activeCase.conclusion}</p>
           <p className="mt-1 text-sm text-[#CBD5E1]">{activeCase.actionHint}</p>
         </div>
       </div>

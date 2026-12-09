@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
 from threading import Lock
-from typing import Callable
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Response
@@ -18,6 +18,8 @@ from backend.app.api.routes import router as api_router
 from backend.app.config import get_settings
 
 load_dotenv()
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("fixit.api")
 
 
@@ -34,6 +36,13 @@ class InMemoryRateLimiter:
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
+            if len(self._buckets) > 2048:
+                stale_keys = [
+                    k for k, q in self._buckets.items() if not q or q[-1] < cutoff
+                ]
+                for stale_key in stale_keys:
+                    del self._buckets[stale_key]
+
             bucket = self._buckets[key]
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
@@ -53,7 +62,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="FixIt Expert System API",
-        version="1.0.0",
+        version="1.1.0",
         description="API sistem pakar berbasis aturan Forward Chaining untuk diagnosis masalah komputer.",
         docs_url="/docs" if settings.env == "development" else None,
         redoc_url=None,
@@ -70,7 +79,7 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def security_and_limits_middleware(
         request: Request,
-        call_next: Callable[[Request], Response],
+        call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
         content_length = request.headers.get("content-length")
         if content_length:
@@ -101,6 +110,7 @@ def create_app() -> FastAPI:
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
         return response
 
     @app.exception_handler(RequestValidationError)

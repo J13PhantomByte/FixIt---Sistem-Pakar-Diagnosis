@@ -232,9 +232,7 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
       return;
     }
     if (!consentGranted) {
-      setConnectionError(
-        'Centang kotak persetujuan terlebih dahulu sebelum menghubungkan Agent.',
-      );
+      setConnectionError('Centang kotak persetujuan terlebih dahulu sebelum menghubungkan Agent.');
       return;
     }
 
@@ -293,9 +291,7 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
     try {
       const scanData = await triggerAgentScan(sessionToken);
       setTelemetry(scanData.snapshot);
-      setScanProgressMsg(
-        '2/3 Mengirim telemetri ke backend FastAPI dan memetakan fakta gejala...',
-      );
+      setScanProgressMsg('2/3 Mengirim telemetri ke backend FastAPI dan memetakan fakta gejala...');
 
       const diagnosis = await diagnoseTelemetry({
         consentGranted: true,
@@ -338,9 +334,10 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
         </h1>
         <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[#CBD5E1]">
           Browser tidak dapat membaca sensor suhu, RAM, atau disk secara langsung. Jalankan FixIt
-          Diagnostic Agent secara lokal (mode baca-saja di <code className="font-mono-tabular text-[#22D3EE]">127.0.0.1:47200</code>)
-          lalu hubungkan ke halaman ini untuk melihat kondisi nyata perangkat dan menjalankan
-          diagnosis aturan Forward Chaining.
+          Diagnostic Agent secara lokal (mode baca-saja di{' '}
+          <code className="font-mono-tabular text-[#22D3EE]">127.0.0.1:47200</code>) lalu hubungkan
+          ke halaman ini untuk melihat kondisi nyata perangkat dan menjalankan diagnosis aturan
+          Forward Chaining.
         </p>
       </div>
 
@@ -604,9 +601,7 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
                   {getSensorLabel(telemetry.ram.status).label}
                 </span>
               </div>
-              <p className="mt-1 text-xs text-[#94A3B8]">
-                Kapasitas memori fisik utama
-              </p>
+              <p className="mt-1 text-xs text-[#94A3B8]">Kapasitas memori fisik utama</p>
               <div className="mt-4 flex items-baseline justify-between">
                 <span className="font-mono-tabular text-2xl font-bold text-[#F8FAFC]">
                   {telemetry.ram.utilization_percent != null
@@ -614,7 +609,9 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
                     : 'Tidak didukung'}
                 </span>
                 <span className="font-mono-tabular text-xs text-[#CBD5E1]">
-                  {telemetry.ram.total_gb != null ? `Total ${telemetry.ram.total_gb.toFixed(2)} GB` : '-'}
+                  {telemetry.ram.total_gb != null
+                    ? `Total ${telemetry.ram.total_gb.toFixed(2)} GB`
+                    : '-'}
                 </span>
               </div>
               {telemetry.ram.utilization_percent != null ? (
@@ -871,7 +868,8 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
               <strong className="text-[#E2E8F0]">
                 {detectedOs ? detectedOs.toUpperCase() : 'Tidak diketahui'}
               </strong>{' '}
-              · Versi Agent: <strong className="text-[#E2E8F0]">v{releaseInfo?.version ?? '1.0.0'}</strong>
+              · Versi Agent:{' '}
+              <strong className="text-[#E2E8F0]">v{releaseInfo?.version ?? '1.0.0'}</strong>
             </p>
           </div>
 
@@ -888,7 +886,10 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
         {releaseLoading ? (
           <div className="mt-5 h-28 animate-pulse rounded-lg border border-[#263859] bg-[#0A1120]" />
         ) : releaseError ? (
-          <div role="alert" className="mt-5 rounded-lg border border-[#FB7185]/40 bg-[#0A1120] p-4 text-sm text-[#FB7185]">
+          <div
+            role="alert"
+            className="mt-5 rounded-lg border border-[#FB7185]/40 bg-[#0A1120] p-4 text-sm text-[#FB7185]"
+          >
             {releaseError}
           </div>
         ) : (
@@ -909,7 +910,8 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
                   {releaseInfo?.status_message}
                 </p>
 
-                {releaseInfo?.published && (releaseInfo.windows_installer || releaseInfo.windows_portable) ? (
+                {releaseInfo?.published &&
+                (releaseInfo.windows_installer || releaseInfo.windows_portable) ? (
                   <div className="mt-4 flex flex-wrap gap-3">
                     {releaseInfo.windows_installer &&
                     isSafeHttpsUrl(releaseInfo.windows_installer.download_url) ? (
@@ -944,11 +946,16 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
                     </p>
                     <p>
                       FixIt tidak menampilkan tautan unduhan palsu. Untuk menerbitkan
-                      <code className="mx-1 font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent-Setup.exe</code>
+                      <code className="mx-1 font-mono-tabular text-[#22D3EE]">
+                        FixIt-Diagnostic-Agent-Setup.exe
+                      </code>
                       dan
-                      <code className="mx-1 font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>,
-                      jalankan GitHub Actions workflow pada tag rilis (contoh <code className="font-mono-tabular">v1.0.0</code>)
-                      atau jalankan <code className="font-mono-tabular">agent\build_windows.bat</code> di Windows.
+                      <code className="mx-1 font-mono-tabular text-[#22D3EE]">
+                        FixIt-Diagnostic-Agent.exe
+                      </code>
+                      , jalankan GitHub Actions workflow pada tag rilis (contoh{' '}
+                      <code className="font-mono-tabular">v1.0.0</code>) atau jalankan{' '}
+                      <code className="font-mono-tabular">agent\build_windows.bat</code> di Windows.
                     </p>
                     {releaseInfo && isSafeHttpsUrl(releaseInfo.releases_page_url) ? (
                       <a
@@ -985,17 +992,27 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
                 </h3>
                 <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-[#CBD5E1]">
                   <li>• Sistem Operasi: Windows 10 atau Windows 11 (64-bit).</li>
-                  <li>• Jalankan <code className="font-mono-tabular">FixIt-Diagnostic-Agent-Setup.exe</code> atau versi portabel <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code>.</li>
-                  <li>• Aplikasi berjalan dalam mode baca-saja tanpa mengubah pengaturan sistem.</li>
+                  <li>
+                    • Jalankan{' '}
+                    <code className="font-mono-tabular">FixIt-Diagnostic-Agent-Setup.exe</code> atau
+                    versi portabel{' '}
+                    <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code>.
+                  </li>
+                  <li>
+                    • Aplikasi berjalan dalam mode baca-saja tanpa mengubah pengaturan sistem.
+                  </li>
                 </ul>
               </div>
               <div>
-                <h3 className="text-sm font-bold text-[#F8FAFC]">
-                  Cara Menghubungkan ke FixIt
-                </h3>
+                <h3 className="text-sm font-bold text-[#F8FAFC]">Cara Menghubungkan ke FixIt</h3>
                 <ol className="mt-2 space-y-1.5 text-xs leading-relaxed text-[#CBD5E1]">
-                  <li>1. Buka aplikasi Agent hingga muncul Kode Pairing 6 karakter pada layar konsol.</li>
-                  <li>2. Klik tombol Periksa Status Agent, masukkan Kode Pairing, dan centang persetujuan.</li>
+                  <li>
+                    1. Buka aplikasi Agent hingga muncul Kode Pairing 6 karakter pada layar konsol.
+                  </li>
+                  <li>
+                    2. Klik tombol Periksa Status Agent, masukkan Kode Pairing, dan centang
+                    persetujuan.
+                  </li>
                   <li>3. Pantau grafik hardware real-time lalu klik Mulai Pemindaian Diagnosis.</li>
                 </ol>
               </div>

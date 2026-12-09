@@ -116,5 +116,47 @@ class TestFixItExpertSystem(unittest.TestCase):
             self.assertIsNone(repo.get_history_by_id(saved["id"]))
 
 
+try:
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import create_app
+
+    HAS_FASTAPI = True
+except ImportError:
+    HAS_FASTAPI = False
+
+
+@unittest.skipUnless(HAS_FASTAPI, "FastAPI/httpx belum terpasang di environment ini")
+class TestFastApiEndpoints(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient(create_app())
+
+    def test_health_and_categories_and_security_headers(self) -> None:
+        resp = self.client.get("/api/health")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+        body = resp.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertGreaterEqual(body["rules_count"], 12)
+
+        cats = self.client.get("/api/categories")
+        self.assertEqual(cats.status_code, 200)
+        self.assertGreaterEqual(len(cats.json()["categories"]), 6)
+
+    def test_diagnose_validation_and_inference(self) -> None:
+        bad = self.client.post("/api/diagnose", json={"symptom_ids": []})
+        self.assertEqual(bad.status_code, 422)
+
+        ok = self.client.post(
+            "/api/diagnose",
+            json={"category_id": "performa", "symptom_ids": ["G01", "G02", "G03"], "save_history": False},
+        )
+        self.assertEqual(ok.status_code, 200)
+        data = ok.json()
+        self.assertEqual(data["status"], "full_match")
+        self.assertEqual(data["matched_rules"][0]["rule_id"], "R01")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

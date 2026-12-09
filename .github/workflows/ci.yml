@@ -1,0 +1,52 @@
+name: FixIt Full-Stack CI (Python 3.15 + Node 22)
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  backend-python-315:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+          cache: "pip"
+
+      - name: Install backend and agent dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install -r agent/requirements.txt
+
+      - name: Run Ruff lint
+        run: ruff check .
+
+      - name: Run pytest suite
+        run: python -m pytest backend/tests/test_diagnosis.py backend/tests/test_agent.py -v
+
+  frontend-node-22:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run TypeScript, oxlint, and ESLint checks
+        run: npm run lint
+
+      - name: Build production bundle
+        run: npm run build

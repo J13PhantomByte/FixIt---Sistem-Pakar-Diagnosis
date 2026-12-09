@@ -1,11 +1,6 @@
 import {useEffect, useState} from 'react';
 import {DiagnosisResultView} from '../components/DiagnosisResultView';
-import {
-  ApiError,
-  deleteHistoryRecord,
-  fetchHistory,
-  fetchHistoryDetail,
-} from '../services/api';
+import {ApiError, deleteHistoryRecord, fetchHistory, fetchHistoryDetail} from '../services/api';
 import type {DiagnosisResponse, HistoryRecordDetail, HistorySummaryItem} from '../types/fixit';
 
 interface HistoryPageProps {
@@ -81,9 +76,7 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
         setSelectedDetail(null);
       }
     } catch (err) {
-      setActionError(
-        err instanceof ApiError ? err.message : 'Gagal menghapus riwayat diagnosis.',
-      );
+      setActionError(err instanceof ApiError ? err.message : 'Gagal menghapus riwayat diagnosis.');
     } finally {
       setDeletingId(null);
     }
@@ -120,7 +113,9 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#263859] pb-4">
           <div>
             <p className="font-mono-tabular text-xs text-[#94A3B8]">
-              Arsip Riwayat · {selectedDetail.source_type === 'telemetry' ? 'Telemetri Agent' : 'Input Manual'} · {formatDateTimeId(selectedDetail.created_at)}
+              Arsip Riwayat ·{' '}
+              {selectedDetail.source_type === 'telemetry' ? 'Telemetri Agent' : 'Input Manual'} ·{' '}
+              {formatDateTimeId(selectedDetail.created_at)}
             </p>
             <h1 className="mt-1 text-2xl font-bold text-[#F8FAFC]">Detail Riwayat Diagnosis</h1>
           </div>
@@ -149,9 +144,7 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
           <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
             Penyimpanan Lokal · SQLite
           </p>
-          <h1 className="mt-2 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">
-            Riwayat Diagnosis
-          </h1>
+          <h1 className="mt-2 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">Riwayat Diagnosis</h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#CBD5E1]">
             Daftar sesi diagnosis manual maupun pemindaian Diagnostic Agent yang tersimpan pada
             basis data SQLite lokal.
@@ -200,8 +193,8 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
         <div className="rounded-xl border border-[#263859] bg-[#111C33] p-8 text-center">
           <h2 className="text-lg font-bold text-[#F8FAFC]">Belum Ada Riwayat Diagnosis</h2>
           <p className="mx-auto mt-2 max-w-md text-sm text-[#94A3B8]">
-            Jalankan diagnosis pertama Anda untuk melihat catatan gejala, aturan yang terpenuhi,
-            dan rekomendasi perbaikannya di halaman ini.
+            Jalankan diagnosis pertama Anda untuk melihat catatan gejala, aturan yang terpenuhi, dan
+            rekomendasi perbaikannya di halaman ini.
           </p>
           <button
             type="button"

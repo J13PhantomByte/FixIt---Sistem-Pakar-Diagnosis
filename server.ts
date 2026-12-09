@@ -22,6 +22,16 @@ const writeBuckets = new Map<string, number[]>();
 function isRateLimited(ip: string): {limited: boolean; retryAfterSec: number} {
   const now = Date.now();
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
+  if (writeBuckets.size > 1000) {
+    for (const [key, list] of writeBuckets.entries()) {
+      const fresh = list.filter((ts) => ts > cutoff);
+      if (fresh.length === 0) {
+        writeBuckets.delete(key);
+      } else {
+        writeBuckets.set(key, fresh);
+      }
+    }
+  }
   const timestamps = (writeBuckets.get(ip) ?? []).filter((ts) => ts > cutoff);
   if (timestamps.length >= RATE_LIMIT_MAX_WRITES) {
     const oldest = timestamps[0] ?? now;
@@ -145,24 +155,33 @@ async function createApp(): Promise<void> {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
     next();
   });
 
   app.use(express.json({limit: MAX_BODY_BYTES}));
 
-  app.use((err: Error & {type?: string; status?: number}, _req: Request, res: Response, next: NextFunction) => {
-    if (err?.type === 'entity.too.large' || err?.status === 413) {
-      res.status(413).json({detail: 'Ukuran payload permintaan melebihi batas maksimum 32 KB.'});
-      return;
-    }
-    if (err instanceof SyntaxError && 'body' in err) {
-      res.status(400).json({detail: 'Format JSON permintaan tidak valid.'});
-      return;
-    }
-    next(err);
-  });
+  app.use(
+    (
+      err: Error & {type?: string; status?: number},
+      _req: Request,
+      res: Response,
+      next: NextFunction,
+    ) => {
+      if (err?.type === 'entity.too.large' || err?.status === 413) {
+        res.status(413).json({detail: 'Ukuran payload permintaan melebihi batas maksimum 32 KB.'});
+        return;
+      }
+      if (err instanceof SyntaxError && 'body' in err) {
+        res.status(400).json({detail: 'Format JSON permintaan tidak valid.'});
+        return;
+      }
+      next(err);
+    },
+  );
 
   app.use('/api', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
     if (req.method === 'POST' || req.method === 'DELETE') {
       const ip = req.ip || 'local';
       const check = isRateLimited(ip);
@@ -186,7 +205,8 @@ async function createApp(): Promise<void> {
   });
 
   app.get('/api/symptoms', async (req, res) => {
-    const categoryId = typeof req.query.category_id === 'string' ? req.query.category_id : undefined;
+    const categoryId =
+      typeof req.query.category_id === 'string' ? req.query.category_id : undefined;
     const qs = categoryId ? `?category_id=${encodeURIComponent(categoryId)}` : '';
     await dispatchBackend(
       req,
@@ -201,7 +221,10 @@ async function createApp(): Promise<void> {
   });
 
   app.post('/api/diagnose', async (req, res) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
     await dispatchBackend(
       req,
       res,
@@ -216,7 +239,10 @@ async function createApp(): Promise<void> {
   });
 
   app.post('/api/diagnose/telemetry', async (req, res) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
     await dispatchBackend(
       req,
       res,
@@ -294,10 +320,18 @@ async function createApp(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        immutable: true,
+        maxAge: '30d',
+      }),
+    );
+    app.use(express.static(distDir, {maxAge: '1h'}));
+    app.get('/{*splat}', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexFile);
       } else {
         res.status(404).send('Build output tidak ditemukan.');

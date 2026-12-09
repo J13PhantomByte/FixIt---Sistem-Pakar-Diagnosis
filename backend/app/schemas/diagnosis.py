@@ -67,13 +67,27 @@ class MatchedRuleItem(BaseModel):
     derived_fact: str
 
 
+class EvidenceItem(BaseModel):
+    fact_id: str
+    component: str
+    observed: str
+    threshold: str
+    status: str
+
+
 class DiagnosisResponse(BaseModel):
+    diagnosis_id: str | None = None
+    timestamp: str | None = None
     history_id: str | None = None
     created_at: str | None = None
+    source_type: str = "manual"
     status: Literal["full_match", "partial_match", "no_match", "no_valid_symptoms"]
     category_id: str | None = None
     selected_symptoms: list[SymptomRef]
     unknown_symptoms: list[str]
+    collected_facts: list[str] = Field(default_factory=list)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    unsupported_sensors: list[str] = Field(default_factory=list)
     matched_rules: list[MatchedRuleItem]
     inference_trace: list[str]
     formula_explanation: str
@@ -93,14 +107,6 @@ class HistorySummaryItem(BaseModel):
     highest_match_pct: float
     summary_message: str
     created_at: str
-
-
-class EvidenceItem(BaseModel):
-    fact_id: str
-    component: str
-    observed: str
-    threshold: str
-    status: str
 
 
 class HistoryRecordDetail(BaseModel):

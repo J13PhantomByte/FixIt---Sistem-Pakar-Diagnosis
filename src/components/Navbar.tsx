@@ -32,10 +32,7 @@ export function Navbar({currentRoute, onNavigate}: NavbarProps) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [mobileOpen]);
 
-  const handleLinkClick = (
-    event: React.MouseEvent<HTMLAnchorElement>,
-    route: AppRoute,
-  ) => {
+  const handleLinkClick = (event: React.MouseEvent<HTMLAnchorElement>, route: AppRoute) => {
     event.preventDefault();
     onNavigate(route);
     setMobileOpen(false);
@@ -79,10 +76,7 @@ export function Navbar({currentRoute, onNavigate}: NavbarProps) {
         </a>
 
         {/* Zone 2: 4 concise single-line text nav links */}
-        <nav
-          aria-label="Navigasi utama"
-          className="hidden md:flex items-center gap-6"
-        >
+        <nav aria-label="Navigasi utama" className="hidden md:flex items-center gap-6">
           {NAV_ITEMS.map((item) => {
             const isActive = currentRoute === item.route;
             return (
@@ -92,9 +86,7 @@ export function Navbar({currentRoute, onNavigate}: NavbarProps) {
                 onClick={(e) => handleLinkClick(e, item.route)}
                 aria-current={isActive ? 'page' : undefined}
                 className={`relative inline-flex min-h-[44px] items-center whitespace-nowrap shrink-0 text-sm font-medium transition-colors ${
-                  isActive
-                    ? 'text-[#22D3EE]'
-                    : 'text-[#CBD5E1] hover:text-[#F8FAFC]'
+                  isActive ? 'text-[#22D3EE]' : 'text-[#CBD5E1] hover:text-[#F8FAFC]'
                 }`}
               >
                 <span>{item.label}</span>
@@ -181,9 +173,7 @@ export function Navbar({currentRoute, onNavigate}: NavbarProps) {
                   onClick={(e) => handleLinkClick(e, item.route)}
                   aria-current={isActive ? 'page' : undefined}
                   className={`flex min-h-[44px] items-center rounded-lg px-3 text-sm font-medium transition-colors ${
-                    isActive
-                      ? 'bg-[#182642] text-[#22D3EE]'
-                      : 'text-[#E2E8F0] hover:bg-[#111C33]'
+                    isActive ? 'bg-[#182642] text-[#22D3EE]' : 'text-[#E2E8F0] hover:bg-[#111C33]'
                   }`}
                 >
                   {item.label}
