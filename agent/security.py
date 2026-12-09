@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
+from pathlib import Path
 import re
 import secrets
+import sys
 import time
 from collections import defaultdict, deque
 from threading import Lock
@@ -44,25 +47,62 @@ def set_extra_allowed_origins(origins: list[str] | tuple[str, ...]) -> None:
     _EXTRA_ALLOWED_ORIGINS = cleaned
 
 
+def _load_config_file_origins() -> tuple[str, ...]:
+    """Membaca origin tambahan opsional dari config.json tanpa perlu flag CLI."""
+    candidates: list[Path] = []
+    explicit = os.getenv("FIXIT_AGENT_CONFIG", "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "fixit-agent.config.json")
+    if os.name == "nt":
+        base_dir = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        candidates.append(base_dir / "FixItDiagnosticAgent" / "config.json")
+    else:
+        candidates.append(Path.home() / ".fixit-agent" / "config.json")
+
+    origins: list[str] = []
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("allowed_origins"), list):
+                for item in parsed["allowed_origins"]:
+                    if isinstance(item, str) and item.strip():
+                        cleaned = item.strip().rstrip("/")
+                        if cleaned not in origins:
+                            origins.append(cleaned)
+        except (OSError, ValueError):
+            continue
+    return tuple(origins)
+
+
 def get_allowed_origins() -> tuple[str, ...]:
     raw = os.getenv("FIXIT_AGENT_ALLOWED_ORIGINS", "").strip()
-    base = DEFAULT_ALLOWED_ORIGINS
+    strict = os.getenv("FIXIT_AGENT_STRICT_ORIGINS", "").strip() == "1"
+    merged: list[str] = [] if (raw and strict) else list(DEFAULT_ALLOWED_ORIGINS)
+
     if raw:
-        env_items = tuple(origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip())
-        if env_items:
-            base = env_items
-    if _EXTRA_ALLOWED_ORIGINS:
-        merged = list(base)
-        for item in _EXTRA_ALLOWED_ORIGINS:
-            if item not in merged:
-                merged.append(item)
-        return tuple(merged)
-    return base
+        for origin in raw.split(","):
+            cleaned = origin.strip().rstrip("/")
+            if cleaned and cleaned not in merged:
+                merged.append(cleaned)
+
+    for item in _load_config_file_origins():
+        if item not in merged:
+            merged.append(item)
+
+    for item in _EXTRA_ALLOWED_ORIGINS:
+        if item not in merged:
+            merged.append(item)
+
+    return tuple(merged)
 
 
 def get_allowed_origin_regex() -> str | None:
-    """Regex origin Vercel untuk CORSMiddleware FastAPI (hanya aktif bila tidak dikunci env)."""
-    if os.getenv("FIXIT_AGENT_ALLOWED_ORIGINS", "").strip():
+    """Regex origin Vercel untuk CORSMiddleware FastAPI (aktif kecuali mode strict)."""
+    if os.getenv("FIXIT_AGENT_STRICT_ORIGINS", "").strip() == "1":
         return None
     return "|".join(p.pattern for p in VERCEL_FIXIT_ORIGIN_PATTERNS)
 
@@ -73,7 +113,7 @@ def is_origin_allowed(origin: str | None) -> bool:
     normalized = origin.strip().rstrip("/")
     if normalized in get_allowed_origins():
         return True
-    if not os.getenv("FIXIT_AGENT_ALLOWED_ORIGINS", "").strip():
+    if os.getenv("FIXIT_AGENT_STRICT_ORIGINS", "").strip() != "1":
         return any(pattern.match(normalized) for pattern in VERCEL_FIXIT_ORIGIN_PATTERNS)
     return False
 

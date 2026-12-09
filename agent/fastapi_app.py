@@ -73,12 +73,17 @@ def create_agent_fastapi_app(
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"detail": "Origin tidak diizinkan mengakses FixIt Diagnostic Agent."},
-                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+                headers={
+                    "Vary": "Origin",
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "no-store",
+                },
             )
 
         if request.method == "OPTIONS":
             preflight = Response(status_code=status.HTTP_204_NO_CONTENT)
             _apply_cors_pna_headers(request, preflight)
+            preflight.headers["Access-Control-Max-Age"] = "600"
             return preflight
 
         client_ip = request.client.host if request.client else "127.0.0.1"

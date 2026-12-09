@@ -113,10 +113,10 @@ def _check_port_available(host: str, port: int) -> tuple[bool, str | None]:
 
 
 def verify_local_health(host: str, port: int, timeout_seconds: float = 5.0) -> tuple[bool, str | None]:
-    """Memverifikasi endpoint GET /health benar-benar merespons HTTP 200 pada 127.0.0.1."""
+    """Memverifikasi endpoint GET /api/v1/health benar-benar merespons HTTP 200 pada 127.0.0.1."""
     deadline = time.monotonic() + max(0.5, timeout_seconds)
     last_error: str | None = None
-    url = f"http://{host}:{port}/health"
+    url = f"http://{host}:{port}/api/v1/health"
 
     while time.monotonic() < deadline:
         try:
@@ -126,14 +126,14 @@ def verify_local_health(host: str, port: int, timeout_seconds: float = 5.0) -> t
                     payload = json.loads(resp.read().decode("utf-8"))
                     if isinstance(payload, dict) and payload.get("status") in {"ok", "ready"}:
                         return True, None
-                    last_error = "Payload /health tidak valid."
+                    last_error = "Payload /api/v1/health tidak valid."
                 else:
                     last_error = f"HTTP status {resp.status}"
         except (urllib.error.URLError, OSError, ValueError) as exc:
             last_error = str(exc)
         time.sleep(0.15)
 
-    return False, last_error or "Timeout menunggu /health lokal."
+    return False, last_error or "Timeout menunggu /api/v1/health lokal."
 
 
 def _pause_if_frozen_error(no_pause: bool) -> None:
@@ -153,7 +153,7 @@ def _print_banner(host: str, port: int, pairing_code: str, engine_label: str) ->
     print("=" * 68)
     print(f" Status        : BERJALAN · Terverifikasi Listening ({engine_label})")
     print(f" Alamat Lokal  : http://{host}:{port} (khusus 127.0.0.1)")
-    print(f" Health Check  : http://{host}:{port}/health")
+    print(f" Health Check  : http://{host}:{port}/api/v1/health")
     print(f" Kode Pairing  : {pairing_code} (berlaku 10 menit)")
     print(f" Origin CORS   : FixIt Vercel HTTPS + {len(get_allowed_origins())} origin terdaftar")
     print("-" * 68)
@@ -182,12 +182,12 @@ def _spawn_health_and_rotation_threads(
             return
         if ok:
             verified_event.set()
-            logger.info("Server lokal terverifikasi listening di http://%s:%s/health (%s)", host, port, engine_label)
+            logger.info("Server lokal terverifikasi listening di http://%s:%s/api/v1/health (%s)", host, port, engine_label)
             _print_banner(host, port, session_manager.pairing_code, engine_label)
         else:
-            logger.error("Verifikasi /health gagal di %s:%s (%s)", host, port, err)
+            logger.error("Verifikasi /api/v1/health gagal di %s:%s (%s)", host, port, err)
             print(
-                f"[FixIt Agent] Peringatan: gagal memverifikasi /health lokal ({err}).",
+                f"[FixIt Agent] Peringatan: gagal memverifikasi /api/v1/health lokal ({err}).",
                 file=sys.stderr,
             )
 

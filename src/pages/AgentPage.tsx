@@ -8,8 +8,8 @@ import {
   disconnectAgentSession,
   fetchAgentTelemetry,
   pairWithAgent,
-  runAgentDiagnostics,
   subscribeAgentTelemetryStream,
+  triggerAgentScan,
 } from '../services/agentClient';
 import {ApiError, diagnoseTelemetry, fetchAgentReleases, isSafeHttpsUrl} from '../services/api';
 import type {
@@ -58,12 +58,20 @@ function getLifecycleLabel(state: AgentLifecycleState): {text: string; colorClas
   switch (state) {
     case 'checking':
       return {text: 'Memeriksa Agent...', colorClass: 'text-[#22D3EE]'};
+    case 'permission_denied':
+      return {text: 'Izin Jaringan Lokal Browser Ditolak', colorClass: 'text-[#FB7185]'};
     case 'permission_required':
-      return {text: 'Izin Diperlukan', colorClass: 'text-[#FBBF24]'};
+      return {text: 'Persetujuan Telemetri Diperlukan', colorClass: 'text-[#FBBF24]'};
+    case 'cors_rejected':
+      return {text: 'Origin Website Ditolak CORS Agent', colorClass: 'text-[#FB7185]'};
     case 'pairing_required':
       return {text: 'Pairing Diperlukan (Agent Siap)', colorClass: 'text-[#FBBF24]'};
     case 'pairing_successful':
       return {text: 'Pairing Berhasil', colorClass: 'text-[#34D399]'};
+    case 'pairing_failed':
+      return {text: 'Pairing Gagal', colorClass: 'text-[#FB7185]'};
+    case 'auth_failed':
+      return {text: 'Autentikasi Sesi Gagal / Kedaluwarsa', colorClass: 'text-[#FB7185]'};
     case 'connected':
       return {text: 'Agent Terhubung (Read-Only)', colorClass: 'text-[#34D399]'};
     case 'connecting':
@@ -72,10 +80,14 @@ function getLifecycleLabel(state: AgentLifecycleState): {text: string; colorClas
       return {text: 'Diagnosis Sedang Berjalan...', colorClass: 'text-[#22D3EE]'};
     case 'scan_completed':
       return {text: 'Diagnosis Selesai · Hasil Tersedia', colorClass: 'text-[#34D399]'};
+    case 'telemetry_failed':
+      return {text: 'Pengambilan Telemetri Gagal', colorClass: 'text-[#FB7185]'};
+    case 'unreachable':
+      return {text: 'Agent Tidak Dapat Dijangkau', colorClass: 'text-[#FB7185]'};
     case 'connection_failed':
       return {text: 'Koneksi Agent Gagal', colorClass: 'text-[#FB7185]'};
     case 'scan_failed':
-      return {text: 'Pemindaian Gagal', colorClass: 'text-[#FB7185]'};
+      return {text: 'Pemindaian Diagnosis Gagal', colorClass: 'text-[#FB7185]'};
     case 'disconnected':
       return {text: 'Koneksi Agent Terputus', colorClass: 'text-[#FBBF24]'};
     case 'not_running':
@@ -177,23 +189,32 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
       setSessionToken(null);
       setTelemetry(null);
       if (err instanceof AgentClientError) {
-        if (err.reason === 'forbidden') {
-          setLifecycle('permission_required');
+        if (err.reason === 'permission_denied') {
+          setLifecycle('permission_denied');
+          setConnectionError(err.message);
+          setConnectionMessage(null);
+        } else if (err.reason === 'cors_rejected') {
+          setLifecycle('cors_rejected');
           setConnectionError(
-            `${err.message} Jalankan Agent dengan origin website ini (${window.location.origin}) dan izinkan akses jaringan lokal pada browser.`,
+            `${err.message} Origin website ini (${window.location.origin}) belum diizinkan oleh FixIt Agent lokal. Perbarui Agent ke v1.1.0+ atau set FIXIT_AGENT_ALLOWED_ORIGINS=${window.location.origin}.`,
           );
           setConnectionMessage(null);
-        } else if (
-          err.reason === 'timeout' ||
-          err.reason === 'http_error' ||
-          err.reason === 'rate_limited'
-        ) {
-          setLifecycle('connection_failed');
+        } else if (err.reason === 'not_running') {
+          setLifecycle('not_running');
+          setConnectionError(err.message);
+          setConnectionMessage(null);
+        } else if (err.reason === 'unreachable') {
+          setLifecycle('unreachable');
+          setConnectionError(err.message);
+          setConnectionMessage(null);
+        } else if (err.reason === 'unauthorized') {
+          setLifecycle('auth_failed');
           setConnectionError(err.message);
           setConnectionMessage(null);
         } else {
-          setLifecycle('not_running');
-          setConnectionMessage(err.message);
+          setLifecycle('connection_failed');
+          setConnectionError(err.message);
+          setConnectionMessage(null);
         }
       } else {
         setLifecycle('not_running');
@@ -209,7 +230,7 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
     void probeAgentHealth();
   }, [loadReleases, probeAgentHealth]);
 
-  // Subscribe to SSE telemetry stream when paired
+  // Subscribe to SSE telemetry stream (with automatic loopback fetch polling fallback) when paired
   useEffect(() => {
     if (!sessionToken) {
       return;
@@ -227,9 +248,15 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
           );
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
-          setStreamWarning('Gagal mengambil pembacaan awal dari Agent.');
+          if (err instanceof AgentClientError && err.reason === 'unauthorized') {
+            setSessionToken(null);
+            setLifecycle('auth_failed');
+            setConnectionError(err.message);
+            return;
+          }
+          setStreamWarning('Gagal mengambil pembacaan awal telemetri dari Agent.');
         }
       });
 
@@ -244,12 +271,19 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
           );
         }
       },
-      onError: () => {
+      onError: (err) => {
         if (!cancelled) {
+          if (err?.reason === 'unauthorized') {
+            setSessionToken(null);
+            setLifecycle('auth_failed');
+            setConnectionError(err.message);
+            return;
+          }
           setStreamWarning(
-            'Aliran telemetri terputus. Periksa apakah FixIt Diagnostic Agent masih berjalan.',
+            err?.message ??
+              'Pengambilan telemetri dari Agent lokal terganggu. Periksa apakah FixIt Diagnostic Agent masih berjalan.',
           );
-          setLifecycle('disconnected');
+          setLifecycle('telemetry_failed');
         }
       },
     });
@@ -266,7 +300,7 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
     setConnectionMessage(null);
 
     if (!pairingCode.trim()) {
-      setLifecycle(agentHealth ? 'pairing_required' : 'not_running');
+      setLifecycle(agentHealth ? 'pairing_failed' : 'not_running');
       setConnectionError('Masukkan Kode Pairing yang tampil di jendela FixIt Diagnostic Agent.');
       return;
     }
@@ -287,12 +321,25 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
       setConnectionMessage(res.message);
       setPairingCode('');
     } catch (err) {
-      setLifecycle(agentHealth ? 'pairing_required' : 'connection_failed');
-      setConnectionError(
-        err instanceof AgentClientError
-          ? err.message
-          : 'Gagal melakukan pairing dengan Agent lokal.',
-      );
+      if (err instanceof AgentClientError) {
+        if (err.reason === 'cors_rejected') {
+          setLifecycle('cors_rejected');
+        } else if (err.reason === 'permission_denied') {
+          setLifecycle('permission_denied');
+        } else if (err.reason === 'unauthorized') {
+          setLifecycle('auth_failed');
+        } else if (err.reason === 'not_running') {
+          setLifecycle('not_running');
+        } else if (err.reason === 'unreachable') {
+          setLifecycle('unreachable');
+        } else {
+          setLifecycle('pairing_failed');
+        }
+        setConnectionError(err.message);
+      } else {
+        setLifecycle('pairing_failed');
+        setConnectionError('Gagal melakukan pairing dengan Agent lokal.');
+      }
     }
   };
 
@@ -329,7 +376,7 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
     setScanProgressMsg('1/3 Mengambil snapshot sensor perangkat keras terbaru dari Agent...');
 
     try {
-      const scanData = await runAgentDiagnostics(sessionToken, 'system_snapshot');
+      const scanData = await triggerAgentScan(sessionToken);
       setTelemetry(scanData.snapshot);
       setScanProgressMsg('2/3 Mengirim telemetri ke backend FastAPI dan memetakan fakta gejala...');
 
@@ -347,13 +394,20 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
         resultRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
       }, 60);
     } catch (err) {
-      setLifecycle('scan_failed');
       setScanProgressMsg(null);
       if (err instanceof AgentClientError) {
+        if (err.reason === 'unauthorized') {
+          setSessionToken(null);
+          setLifecycle('auth_failed');
+        } else {
+          setLifecycle('telemetry_failed');
+        }
         setScanError(err.message);
       } else if (err instanceof ApiError) {
+        setLifecycle('scan_failed');
         setScanError(err.message);
       } else {
+        setLifecycle('scan_failed');
         setScanError('Pemindaian gagal diproses. Periksa koneksi ke Agent dan backend FixIt.');
       }
     }
@@ -362,11 +416,14 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
   const lifecycleBadge = getLifecycleLabel(lifecycle);
   const isConnected =
     Boolean(sessionToken) &&
-    lifecycle !== 'not_running' &&
-    lifecycle !== 'connection_failed' &&
-    lifecycle !== 'checking';
+    (lifecycle === 'pairing_successful' ||
+      lifecycle === 'connected' ||
+      lifecycle === 'scanning' ||
+      lifecycle === 'scan_completed' ||
+      lifecycle === 'scan_failed' ||
+      lifecycle === 'telemetry_failed');
   const currentOrigin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://fixit.vercel.app';
+    typeof window !== 'undefined' ? window.location.origin : 'https://fixit-ten-orcin.vercel.app';
   const isHttpsProduction = typeof window !== 'undefined' && window.location.protocol === 'https:';
 
   return (
@@ -457,12 +514,14 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
         ) : null}
 
         {lifecycle === 'not_running' ||
+        lifecycle === 'unreachable' ||
+        lifecycle === 'permission_denied' ||
+        lifecycle === 'cors_rejected' ||
         lifecycle === 'connection_failed' ||
+        lifecycle === 'auth_failed' ||
         lifecycle === 'permission_required' ? (
           <div className="mt-4 space-y-3 rounded-lg border border-[#FBBF24]/40 bg-[#0A1120] p-4 text-xs leading-relaxed text-[#CBD5E1]">
-            <p className="font-semibold text-[#FBBF24]">
-              Mengapa Agent lokal belum terhubung dari browser ini?
-            </p>
+            <p className="font-semibold text-[#FBBF24]">Panduan Koneksi Agent Lokal dari Browser</p>
             <p>
               Server Vercel berjalan di cloud dan <strong>tidak</strong> menjalankan maupun
               mengakses <code className="font-mono-tabular text-[#22D3EE]">127.0.0.1:47200</code>{' '}
@@ -473,8 +532,9 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
               <li>
                 1. Unduh dan jalankan{' '}
                 <code className="font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>{' '}
-                (atau jalankan <code className="font-mono-tabular">python -m agent.main</code>)
-                hingga tampil status <strong>BERJALAN</strong> dan Kode Pairing 6 karakter.
+                versi terbaru (v1.1.0+, atau{' '}
+                <code className="font-mono-tabular">python -m agent.main</code>) hingga tampil
+                status <strong>BERJALAN</strong> dan Kode Pairing 6 karakter.
               </li>
               <li>
                 2. Verifikasi di PowerShell Windows:{' '}
@@ -482,16 +542,29 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
                   Test-NetConnection 127.0.0.1 -Port 47200
                 </code>{' '}
                 harus bernilai{' '}
-                <code className="font-mono-tabular text-[#34D399]">TcpTestSucceeded : True</code>.
+                <code className="font-mono-tabular text-[#34D399]">TcpTestSucceeded : True</code>,
+                dan{' '}
+                <code className="font-mono-tabular text-[#E2E8F0]">
+                  Invoke-RestMethod http://127.0.0.1:47200/api/v1/health
+                </code>{' '}
+                harus mengembalikan <code className="font-mono-tabular">status: ready</code>.
               </li>
               {isHttpsProduction ? (
                 <li>
-                  3. Karena website ini menggunakan HTTPS, izinkan permintaan browser ke jaringan
-                  lokal/loopback saat Chrome/Edge menampilkan prompt izin. Jika Anda memakai domain
-                  kustom, jalankan Agent dengan:{' '}
+                  3. Karena website ini menggunakan HTTPS, klik <strong>Izinkan / Allow</strong>{' '}
+                  saat Chrome/Edge menampilkan prompt izin <em>Local network access</em> (atau buka
+                  pengaturan ikon gembok situs → <strong>Local network / Jaringan lokal</strong>).
+                  Agent v1.1.0+ sudah mengizinkan{' '}
+                  <code className="font-mono-tabular text-[#22D3EE]">{currentOrigin}</code> secara
+                  bawaan; untuk domain lain atur variabel{' '}
                   <code className="font-mono-tabular text-[#22D3EE]">
-                    FixIt-Diagnostic-Agent.exe --allowed-origin {currentOrigin}
-                  </code>
+                    FIXIT_AGENT_ALLOWED_ORIGINS={currentOrigin}
+                  </code>{' '}
+                  atau gunakan flag{' '}
+                  <code className="font-mono-tabular text-[#22D3EE]">
+                    --allowed-origin {currentOrigin}
+                  </code>{' '}
+                  (khusus v1.1.0+).
                 </li>
               ) : null}
             </ol>
@@ -979,7 +1052,7 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
                 {detectedOs ? detectedOs.toUpperCase() : 'Tidak diketahui'}
               </strong>{' '}
               · Versi Agent:{' '}
-              <strong className="text-[#E2E8F0]">v{releaseInfo?.version ?? '1.0.0'}</strong>
+              <strong className="text-[#E2E8F0]">v{releaseInfo?.version ?? '1.1.0'}</strong>
             </p>
           </div>
 

@@ -156,29 +156,34 @@ Konfigurasi `vercel.json` menggunakan arsitektur **Vercel Multi-Service**:
 1. Pengguna membuka website FixIt HTTPS di Vercel (`https://fixit-ten-orcin.vercel.app`). Frontend berkomunikasi ke backend produksi melalui path relatif `/api` (`VITE_API_BASE_URL=/api`).
 2. Browser di komputer pengguna menghubungi Agent lokal langsung pada `http://127.0.0.1:47200` (server Vercel **tidak pernah** mencoba mengakses `127.0.0.1` pengguna).
 3. Browser melakukan preflight **CORS + Private Network Access** (`targetAddressSpace: "loopback"`). Agent memverifikasi header `Host` (anti-DNS-rebinding) dan `Origin` sebelum mengizinkan akses.
-4. Setelah pengguna memasukkan Kode Pairing 6 karakter (berlaku 10 menit) dan mencentang persetujuan, website memperoleh token sesi in-memory (berlaku 30 menit), menerima snapshot hardware (`/system-info` & SSE `/api/v1/stream`), dapat menjalankan pemeriksaan baca-saja (`POST /diagnostics`), lalu mengirimkan telemetri ke `/api/diagnose/telemetry` di backend Vercel untuk dievaluasi oleh mesin **Forward Chaining**.
+4. Setelah pengguna memasukkan Kode Pairing 6 karakter (berlaku 10 menit) dan mencentang persetujuan, website memperoleh token sesi in-memory (berlaku 30 menit), menerima snapshot hardware (`/api/v1/telemetry` & SSE `/api/v1/stream`, dengan fallback polling otomatis), dapat memicu pemindaian (`POST /api/v1/scan`), lalu mengirimkan telemetri ke `/api/diagnose/telemetry` di backend Vercel untuk dievaluasi oleh mesin **Forward Chaining**.
 
 ### Menjalankan, Menghentikan, & Memverifikasi Agent Lokal
-1. **Jalankan Agent** di Windows (melalui `FixIt-Diagnostic-Agent.exe` atau sumber Python):
+1. **Jalankan Agent** di Windows (melalui `FixIt-Diagnostic-Agent.exe` v1.1.0+ atau sumber Python):
    ```bat
    python -m agent.main
    ```
-   Tunggu hingga jendela konsol menampilkan `Status : BERJALAN · Terverifikasi Listening` (Agent memverifikasi `GET http://127.0.0.1:47200/health` terlebih dahulu sebelum menampilkan banner siap). Log operasional aman tersimpan di `%LOCALAPPDATA%\FixItDiagnosticAgent\agent.log` (Windows) atau `~/.fixit-agent/agent.log` (Linux/macOS) tanpa mencatat kode pairing atau token sesi.
-   Jika website Vercel Anda menggunakan **custom domain** (di luar `https://fixit-ten-orcin.vercel.app` atau pola `fix*.vercel.app`), daftarkan origin-nya saat menjalankan Agent:
-   ```bat
-   FixIt-Diagnostic-Agent.exe --allowed-origin https://domain-anda.com
-   ```
-   atau melalui environment variable:
-   ```bat
-   set FIXIT_AGENT_ALLOWED_ORIGINS=https://domain-anda.com,http://localhost:3000
-   python -m agent.main
-   ```
+   Tunggu hingga jendela konsol menampilkan `Status : BERJALAN · Terverifikasi Listening` (Agent memverifikasi `GET http://127.0.0.1:47200/api/v1/health` terlebih dahulu sebelum menampilkan banner siap). Log operasional aman tersimpan di `%LOCALAPPDATA%\FixItDiagnosticAgent\agent.log` (Windows) atau `~/.fixit-agent/agent.log` (Linux/macOS) tanpa mencatat kode pairing atau token sesi.
+   Origin produksi `https://fixit-ten-orcin.vercel.app` sudah diizinkan secara bawaan. Jika website Anda menggunakan **custom domain** tambahan, tambahkan melalui salah satu cara berikut (tidak wajib memakai flag CLI):
+   - **Berkas konfigurasi** `%LOCALAPPDATA%\FixItDiagnosticAgent\config.json` (atau `fixit-agent.config.json` di folder `.exe`):
+     ```json
+     {"allowed_origins": ["https://domain-anda.com"]}
+     ```
+   - **Environment variable**:
+     ```bat
+     set FIXIT_AGENT_ALLOWED_ORIGINS=https://domain-anda.com,http://localhost:3000
+     FixIt-Diagnostic-Agent.exe
+     ```
+   - **Argumen CLI** (didukung mulai v1.1.0+):
+     ```bat
+     FixIt-Diagnostic-Agent.exe --allowed-origin https://domain-anda.com
+     ```
 2. **Verifikasi Port 47200 & Health Check (PowerShell Windows)**:
    ```powershell
    Test-NetConnection 127.0.0.1 -Port 47200
-   Invoke-RestMethod http://127.0.0.1:47200/health
+   Invoke-RestMethod http://127.0.0.1:47200/api/v1/health | ConvertTo-Json -Depth 10
    ```
-   Pastikan `TcpTestSucceeded : True` dan endpoint `/health` mengembalikan `"status": "ok"`.
+   Pastikan `TcpTestSucceeded : True` dan endpoint `/api/v1/health` mengembalikan `"status": "ready"`.
 3. **Menghentikan Agent dengan Aman**:
    - Tekan `Ctrl+C` pada jendela terminal/konsol Agent (atau tutup jendela Agent), atau dari PowerShell:
    ```powershell
@@ -189,8 +194,10 @@ Konfigurasi `vercel.json` menggunakan arsitektur **Vercel Multi-Service**:
 | Gejala / Pesan Error | Penyebab Kemungkinan | Solusi |
 | :--- | :--- | :--- |
 | `TcpTestSucceeded : False` atau `Agent Tidak Berjalan` | Agent belum dijalankan, sudah ditutup, atau gagal startup | Jalankan ulang `FixIt-Diagnostic-Agent.exe` / `python -m agent.main`, periksa `%LOCALAPPDATA%\FixItDiagnosticAgent\agent.log` |
+| Website tetap gagal terhubung padahal PowerShell `/api/v1/health` sukses | Masih memakai `.exe` lama (v1.0.0) tanpa origin `fixit-ten-orcin.vercel.app` / PNA, atau browser memblokir *Local Network Access* | Rebuild/unduh `.exe` v1.1.0+, dan klik **Allow / Izinkan** pada izin *Local network* Chrome/Edge |
+| `error: unrecognized arguments: --allowed-origin` | `.exe` yang dijalankan masih build v1.0.0 lama | Rebuild `.exe` dari source terbaru (`agent\build_windows.bat`) atau gunakan `FIXIT_AGENT_ALLOWED_ORIGINS` / `config.json` pada v1.1.0+ |
 | `[GAGAL] Port 127.0.0.1:47200 sudah digunakan` | Ada instance FixIt Agent lain atau aplikasi lain di port `47200` | Cek `netstat -ano \| findstr :47200`, hentikan proses lama, atau gunakan `--port 47201` untuk pengujian lokal |
-| `403 Origin tidak diizinkan` atau diblokir browser HTTPS | Domain website belum masuk allowlist CORS atau prompt Local Network Access ditolak | Izinkan akses Local Network / Loopback di browser, atau jalankan `--allowed-origin https://domain-anda` |
+| `403 Origin tidak diizinkan` | Domain website belum masuk allowlist CORS | Tambahkan origin lewat `config.json`, `FIXIT_AGENT_ALLOWED_ORIGINS`, atau `--allowed-origin` (v1.1.0+) |
 | `410 Kode pairing sudah kedaluwarsa` | Kode pairing idle melebihi masa berlaku 10 menit | Baca kode pairing terbaru pada konsol Agent lalu kirim ulang |
 | `401 Sesi belum terhubung atau token tidak valid` | Agent di-restart atau token sesi 30 menit telah berakhir | Klik **Hubungkan Ulang** dan masukkan Kode Pairing aktif dari konsol Agent |
 | Peringatan Windows SmartScreen *Unknown publisher* | `.exe` PyInstaller belum memiliki sertifikat *code-signing* komersial | Cocokkan SHA-256 dengan `SHA256SUMS.txt` di GitHub Releases lalu pilih *More info → Run anyway* |

@@ -49,7 +49,7 @@ def get_latest_agent_release(force_refresh: bool = False) -> dict[str, Any]:
         "published": False,
         "repo_url": REPO_HTML_URL,
         "releases_page_url": RELEASES_PAGE_URL,
-        "version": "1.0.0",
+        "version": "1.1.0",
         "tag_name": None,
         "published_at": None,
         "windows_installer": None,

@@ -58,6 +58,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             if self.headers.get("Access-Control-Request-Private-Network", "").strip().lower() == "true":
                 self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Vary", "Origin, Access-Control-Request-Private-Network")
+        elif origin:
+            self.send_header("Vary", "Origin")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
 
@@ -144,6 +146,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             return
         self.send_response(HTTPStatus.NO_CONTENT)
         self._apply_cors_and_security_headers()
+        self.send_header("Access-Control-Max-Age", "600")
         self.end_headers()
 
     def do_GET(self) -> None:

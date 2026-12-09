@@ -7,15 +7,21 @@ export type SensorStatus = 'normal' | 'warning' | 'critical' | 'unsupported' | '
 export type AgentLifecycleState =
   | 'checking'
   | 'not_running'
-  | 'connection_failed'
+  | 'unreachable'
+  | 'permission_denied'
   | 'permission_required'
+  | 'cors_rejected'
+  | 'connection_failed'
   | 'pairing_required'
   | 'connecting'
   | 'pairing_successful'
+  | 'pairing_failed'
+  | 'auth_failed'
   | 'connected'
   | 'scanning'
   | 'disconnected'
   | 'scan_completed'
+  | 'telemetry_failed'
   | 'scan_failed';
 
 export interface Category {

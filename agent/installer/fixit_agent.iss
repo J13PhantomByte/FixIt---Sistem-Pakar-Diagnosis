@@ -2,7 +2,7 @@
 ; Dijalankan di Windows (lokal atau GitHub Actions windows-latest) setelah PyInstaller selesai.
 
 #define MyAppName "FixIt Diagnostic Agent"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "FixIt Project"
 #define MyAppURL "https://github.com/J13PhantomByte/FixIt---Sistem-Pakar-Diagnosis"
 #define MyAppExeName "FixIt-Diagnostic-Agent.exe"

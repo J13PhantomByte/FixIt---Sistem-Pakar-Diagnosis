@@ -613,6 +613,136 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         ok_closed, _ = verify_local_health("127.0.0.1", port, timeout_seconds=0.6)
         self.assertFalse(ok_closed)
 
+    def test_12_config_file_and_additive_allowed_origins(self) -> None:
+        from agent.security import get_allowed_origins, is_origin_allowed
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = Path(tmp_dir) / "config.json"
+            cfg_path.write_text(
+                json.dumps({"allowed_origins": ["https://custom-fixit.example.com/"]}),
+                encoding="utf-8",
+            )
+            old_env = os.environ.get("FIXIT_AGENT_ALLOWED_ORIGINS")
+            old_cfg = os.environ.get("FIXIT_AGENT_CONFIG")
+            os.environ["FIXIT_AGENT_ALLOWED_ORIGINS"] = "https://staging.example.com"
+            os.environ["FIXIT_AGENT_CONFIG"] = str(cfg_path)
+            try:
+                origins = get_allowed_origins()
+                self.assertIn("https://fixit-ten-orcin.vercel.app", origins)
+                self.assertIn("https://staging.example.com", origins)
+                self.assertIn("https://custom-fixit.example.com", origins)
+                self.assertTrue(is_origin_allowed("https://fixit-ten-orcin.vercel.app"))
+                self.assertTrue(is_origin_allowed("https://custom-fixit.example.com"))
+                self.assertFalse(is_origin_allowed("https://evil.example.com"))
+            finally:
+                if old_env is None:
+                    os.environ.pop("FIXIT_AGENT_ALLOWED_ORIGINS", None)
+                else:
+                    os.environ["FIXIT_AGENT_ALLOWED_ORIGINS"] = old_env
+                if old_cfg is None:
+                    os.environ.pop("FIXIT_AGENT_CONFIG", None)
+                else:
+                    os.environ["FIXIT_AGENT_CONFIG"] = old_cfg
+
+    def test_13_full_end_to_end_agent_to_forward_chaining_flow(self) -> None:
+        collector = HardwareCollector(min_interval_seconds=0.1)
+        sessions = PairingSessionManager(initial_pairing_code="E2E999")
+        server = AgentHttpServer(("127.0.0.1", 0), collector, sessions)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        vercel_origin = "https://fixit-ten-orcin.vercel.app"
+
+        try:
+            # 1. Browser memeriksa /api/v1/health
+            code, health = _http_request(
+                f"{base}/api/v1/health",
+                headers={"Origin": vercel_origin},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(health["status"], "ready")
+            self.assertFalse(health["paired"])
+            self.assertTrue(health["requires_pairing"])
+
+            # 2. Browser preflight OPTIONS + PNA
+            preflight_req = urllib.request.Request(
+                f"{base}/api/v1/pair",
+                method="OPTIONS",
+                headers={
+                    "Origin": vercel_origin,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type, Authorization",
+                    "Access-Control-Request-Private-Network": "true",
+                },
+            )
+            with urllib.request.urlopen(preflight_req, timeout=4.0) as resp:
+                self.assertEqual(resp.status, 204)
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), vercel_origin)
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+                self.assertEqual(resp.headers.get("Access-Control-Max-Age"), "600")
+
+            # 3. User memasukkan kode pairing & consent
+            code, paired = _http_request(
+                f"{base}/api/v1/pair",
+                method="POST",
+                body={"pairing_code": "E2E999", "consent_granted": True},
+                headers={"Origin": vercel_origin},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(paired["connected"])
+            token = paired["session_token"]
+
+            # 4. Frontend mengambil telemetri & memicu scan
+            code, telemetry = _http_request(
+                f"{base}/api/v1/telemetry",
+                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("cpu", telemetry)
+
+            code, scan_data = _http_request(
+                f"{base}/api/v1/scan",
+                method="POST",
+                body={},
+                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+            )
+            self.assertEqual(code, 200)
+            snapshot = scan_data["snapshot"]
+
+            # 5. Frontend mengirim telemetri ke cloud backend -> Forward Chaining
+            diag_code, diag_res = handle_command(
+                {
+                    "action": "diagnose_telemetry",
+                    "consent_granted": True,
+                    "save_history": False,
+                    "telemetry": snapshot,
+                }
+            )
+            self.assertEqual(diag_code, 200)
+            self.assertEqual(diag_res["source_type"], "telemetry")
+            self.assertIn(diag_res["status"], ("full_match", "partial_match", "no_match"))
+            self.assertIn("inference_trace", diag_res)
+
+            # 6. Disconnect mengakhiri sesi
+            code, disc = _http_request(
+                f"{base}/api/v1/disconnect",
+                method="POST",
+                body={},
+                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(disc["connected"])
+
+            code, _ = _http_request(
+                f"{base}/api/v1/telemetry",
+                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+            )
+            self.assertEqual(code, 401)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
