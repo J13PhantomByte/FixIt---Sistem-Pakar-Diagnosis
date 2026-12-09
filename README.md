@@ -131,11 +131,11 @@ npm run build
 
 Konfigurasi `vercel.json` menggunakan arsitektur **Vercel Multi-Service**:
 - `app` (`root: "."`, `framework: "vite"`): melayani antarmuka web SPA (`/`).
-- `backend` (`root: "backend"`, `framework: "fastapi"`, `entrypoint: "main.py"`, `runtime: "python3.14"`): melayani endpoint API `/api/*`.
+- `backend` (`root: "backend"`, `framework: "fastapi"`, `entrypoint: "main.py"`, `runtime: "python"`): melayani endpoint API `/api/*`.
 - `agent/` **tidak** dideploy ke Vercel karena merupakan aplikasi utilitas desktop lokal (`127.0.0.1:47200`) yang diunduh dari GitHub Releases.
 
 Catatan penting produksi Vercel:
-- **Runtime Python**: Vercel saat ini mendukung hingga `python3.14` (Python 3.15 tetap dipertahankan untuk eksekusi lokal, Diagnostic Agent, dan CI).
+- **Runtime Python**: Pada `vercel.json` Services, nilai `runtime` harus berupa keluarga runtime (`"python"`), sedangkan versi Python untuk `@vercel/python` dipin melalui `backend/.python-version` (`3.14`, versi terbaru yang didukung Vercel; Python 3.15 tetap dipertahankan untuk eksekusi lokal, Diagnostic Agent, dan CI).
 - **Persistensi Database**: Sistem berkas serverless Vercel bersifat read-only kecuali `/tmp` (sementara). Di Vercel, SQLite otomatis menggunakan `/tmp/fixit.db` agar fungsi tidak gagal, namun data riwayat akan terhapus saat cold start. Untuk penyimpanan riwayat permanen di produksi, hubungkan PostgreSQL Supabase menggunakan skema `backend/app/models/supabase_schema.sql`.
 
 ## Dokumentasi Endpoint API
