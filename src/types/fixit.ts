@@ -5,7 +5,10 @@ export type OsFamily = 'windows' | 'macos' | 'linux';
 export type SensorStatus = 'normal' | 'warning' | 'critical' | 'unsupported' | 'unknown';
 
 export type AgentLifecycleState =
+  | 'checking'
   | 'not_running'
+  | 'connection_failed'
+  | 'permission_required'
   | 'connecting'
   | 'connected'
   | 'scanning'
@@ -207,6 +210,8 @@ export interface HardwareSnapshot {
 
 export interface AgentHealthResponse {
   status: string;
+  service?: string;
+  version?: string;
   agent_name: string;
   agent_version: string;
   os_family: OsFamily | 'unknown';

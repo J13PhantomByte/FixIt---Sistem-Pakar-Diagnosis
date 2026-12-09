@@ -10,7 +10,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from agent.collectors.collector import HardwareCollector, detect_os_family
-from agent.security import PairingSessionManager, is_origin_allowed
+from agent.security import (
+    LocalRateLimiter,
+    PairingSessionManager,
+    is_local_host_header,
+    is_origin_allowed,
+)
 from agent.version import AGENT_NAME, AGENT_VERSION
 
 MAX_PAIR_BODY_BYTES = 4096
@@ -28,6 +33,7 @@ class AgentHttpServer(ThreadingHTTPServer):
     ) -> None:
         self.collector = collector
         self.session_manager = session_manager
+        self.rate_limiter = LocalRateLimiter(max_requests=180, window_seconds=60.0)
         super().__init__(server_address, AgentRequestHandler)
 
 
@@ -38,24 +44,70 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         # Hindari mencetak token atau detail sensitif ke stdout
         return
 
-    def _apply_cors_and_security_headers(self) -> None:
+    def _apply_cors_and_security_headers(self, include_cors: bool = True) -> None:
         origin = self.headers.get("Origin")
-        if origin and is_origin_allowed(origin):
+        if include_cors and origin and is_origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin.strip().rstrip("/"))
-            self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            if self.headers.get("Access-Control-Request-Private-Network", "").strip().lower() == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Vary", "Origin, Access-Control-Request-Private-Network")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
 
-    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+    def _send_json(
+        self,
+        status_code: int,
+        payload: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+        include_cors: bool = True,
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
-        self._apply_cors_and_security_headers()
+        self._apply_cors_and_security_headers(include_cors=include_cors)
+        if extra_headers:
+            for key, val in extra_headers.items():
+                self.send_header(key, val)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def _validate_request_security(self, check_rate_limit: bool = True) -> bool:
+        expected_port = self.server.server_address[1]
+        if not is_local_host_header(self.headers.get("Host"), expected_port=expected_port):
+            self._drain_small_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"detail": "Header Host tidak valid untuk layanan lokal FixIt Agent."},
+                include_cors=False,
+            )
+            return False
+
+        origin = self.headers.get("Origin")
+        if origin and not is_origin_allowed(origin):
+            self._drain_small_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"detail": "Origin tidak diizinkan mengakses FixIt Diagnostic Agent."},
+                include_cors=False,
+            )
+            return False
+
+        if check_rate_limit:
+            client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            allowed, retry_after = self.server.rate_limiter.allow(client_ip)
+            if not allowed:
+                self._drain_small_body()
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"detail": "Terlalu banyak permintaan ke Agent lokal. Coba lagi sebentar."},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return False
+
+        return True
 
     def _extract_token(self, query_params: dict[str, list[str]]) -> str | None:
         auth_header = self.headers.get("Authorization", "")
@@ -83,18 +135,34 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         return True, parsed
 
     def do_OPTIONS(self) -> None:
-        origin = self.headers.get("Origin")
-        if origin and not is_origin_allowed(origin):
-            self._send_json(HTTPStatus.FORBIDDEN, {"detail": "Origin tidak diizinkan."})
+        if not self._validate_request_security(check_rate_limit=False):
             return
         self.send_response(HTTPStatus.NO_CONTENT)
         self._apply_cors_and_security_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._validate_request_security(check_rate_limit=True):
+            return
+
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+
+        if path == "/health":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "service": AGENT_NAME,
+                    "version": AGENT_VERSION,
+                    "os_family": detect_os_family(),
+                    "paired": self.server.session_manager.is_paired(),
+                    "requires_pairing": True,
+                    "read_only": True,
+                },
+            )
+            return
 
         if path == "/api/v1/health":
             self._send_json(
@@ -119,7 +187,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/v1/telemetry":
+        if path in {"/system-info", "/api/v1/telemetry"}:
             snapshot = self.server.collector.collect(force_refresh=False)
             self._send_json(HTTPStatus.OK, snapshot.to_dict())
             return
@@ -154,15 +222,13 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self.rfile.read(length)
 
     def do_POST(self) -> None:
+        if not self._validate_request_security(check_rate_limit=True):
+            return
+
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
-
         origin = self.headers.get("Origin")
-        if origin and not is_origin_allowed(origin):
-            self._drain_small_body()
-            self._send_json(HTTPStatus.FORBIDDEN, {"detail": "Origin tidak diizinkan."})
-            return
 
         if path == "/api/v1/pair":
             ok, body_or_err = self._read_json_body()

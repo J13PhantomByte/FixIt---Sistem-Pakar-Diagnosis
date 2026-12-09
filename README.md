@@ -127,14 +127,48 @@ npm run format:check
 npm run build
 ```
 
-## Deployment di Vercel (Multi-Service)
+## Deployment di Vercel (Multi-Service) & Koneksi Local Diagnostic Agent
 
 Konfigurasi `vercel.json` menggunakan arsitektur **Vercel Multi-Service**:
 - `app` (`root: "."`, `framework: "vite"`): melayani antarmuka web SPA (`/`).
 - `backend` (`root: "backend"`, `framework: "fastapi"`, `entrypoint: "main.py"`, `runtime: "python"`): melayani endpoint API `/api/*`.
-- `agent/` **tidak** dideploy ke Vercel karena merupakan aplikasi utilitas desktop lokal (`127.0.0.1:47200`) yang diunduh dari GitHub Releases.
+- `agent/` **tidak** dideploy ke Vercel karena merupakan aplikasi utilitas desktop lokal (`127.0.0.1:47200`) yang berjalan di komputer pengguna.
 
-Catatan penting produksi Vercel:
+### Cara Kerja Website Vercel + Local Diagnostic Agent
+1. Pengguna membuka website FixIt HTTPS di Vercel. Frontend berkomunikasi ke backend produksi melalui path relatif `/api` (`VITE_API_BASE_URL=/api`).
+2. Browser di komputer pengguna menghubungi Agent lokal langsung pada `http://127.0.0.1:47200` (server Vercel **tidak pernah** mencoba mengakses `127.0.0.1` pengguna).
+3. Browser melakukan preflight **CORS + Private Network Access** (`targetAddressSpace: "loopback"`). Agent memverifikasi header `Host` dan `Origin` sebelum mengizinkan akses.
+4. Setelah pengguna memasukkan Kode Pairing 6 karakter dan mencentang persetujuan, website menerima snapshot hardware (`/system-info` & SSE `/api/v1/stream`) lalu mengirimkannya ke `/api/diagnose/telemetry` di backend Vercel untuk dievaluasi oleh mesin **Forward Chaining**.
+
+### Menjalankan & Memverifikasi Agent Lokal untuk Website Vercel
+1. **Jalankan Agent** di Windows (melalui `FixIt-Diagnostic-Agent.exe` atau sumber Python):
+   ```bat
+   python -m agent.main
+   ```
+   Jika website Vercel Anda menggunakan **custom domain** (di luar pola `fix*.vercel.app`), daftarkan origin-nya saat menjalankan Agent:
+   ```bat
+   FixIt-Diagnostic-Agent.exe --allowed-origin https://domain-anda.com
+   ```
+   atau melalui environment variable:
+   ```bat
+   set FIXIT_AGENT_ALLOWED_ORIGINS=https://domain-anda.com,http://localhost:3000
+   python -m agent.main
+   ```
+2. **Verifikasi Port 47200 & Health Check (PowerShell Windows)**:
+   ```powershell
+   Test-NetConnection 127.0.0.1 -Port 47200
+   Invoke-RestMethod http://127.0.0.1:47200/health
+   ```
+   Pastikan `TcpTestSucceeded : True` dan endpoint `/health` mengembalikan `"status": "ok"`.
+
+### Troubleshooting Port 47200 & Izin Browser
+- **`TcpTestSucceeded : False`**: Agent belum berjalan atau jendela konsolnya sudah ditutup. Jalankan ulang `FixIt-Diagnostic-Agent.exe` atau `python -m agent.main`.
+- **Konflik Port 47200**: Jika muncul pesan bahwa port `47200` sudah digunakan, periksa prosesnya via `netstat -ano | findstr :47200` lalu hentikan proses lama atau jalankan pada port alternatif `--port 47201` (untuk pengujian lokal).
+- **Browser HTTPS Memblokir Localhost (Chrome/Edge)**: Saat mengakses `http://127.0.0.1:47200` dari halaman HTTPS Vercel, izinkan prompt **Local Network Access / Loopback** pada browser bila muncul. Pastikan origin website Anda diizinkan oleh Agent.
+- **Peringatan Windows SmartScreen (Executable Belum Ditandatangani)**: `FixIt-Diagnostic-Agent.exe` yang dibangun dengan PyInstaller belum memiliki sertifikat *code-signing* komersial. Jika Windows Defender SmartScreen menampilkan peringatan *Unknown publisher*, verifikasi hash SHA-256 pada berkas `SHA256SUMS.txt` dari GitHub Releases sebelum memilih *More info → Run anyway*.
+
+### Catatan Produksi Vercel Lainnya
+- **Konfigurasi URL Produksi Frontend**: Biarkan `VITE_API_BASE_URL=/api` agar browser selalu memanggil backend multi-service pada domain Vercel yang sama (jangan gunakan URL `localhost` di produksi).
 - **Runtime Python**: Pada `vercel.json` Services, nilai `runtime` harus berupa keluarga runtime (`"python"`), sedangkan versi Python untuk `@vercel/python` dipin melalui `backend/.python-version` (`3.14`, versi terbaru yang didukung Vercel; Python 3.15 tetap dipertahankan untuk eksekusi lokal, Diagnostic Agent, dan CI).
 - **Persistensi Database**: Sistem berkas serverless Vercel bersifat read-only kecuali `/tmp` (sementara). Di Vercel, SQLite otomatis menggunakan `/tmp/fixit.db` agar fungsi tidak gagal, namun data riwayat akan terhapus saat cold start. Untuk penyimpanan riwayat permanen di produksi, hubungkan PostgreSQL Supabase menggunakan skema `backend/app/models/supabase_schema.sql`.
 

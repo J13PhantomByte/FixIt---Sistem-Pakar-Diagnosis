@@ -1,11 +1,13 @@
-"""Keamanan sesi pairing, token, validasi origin CORS, dan proteksi brute-force untuk FixIt Agent."""
+"""Keamanan sesi pairing, token, validasi origin CORS/PNA, anti-DNS-rebinding, dan rate-limit FixIt Agent."""
 
 from __future__ import annotations
 
 import hmac
 import os
+import re
 import secrets
 import time
+from collections import defaultdict, deque
 from threading import Lock
 
 PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -19,24 +21,97 @@ DEFAULT_ALLOWED_ORIGINS = (
     "https://ais-pre-n7pqw2ntghaviihuyhnyyf-614600524802.asia-southeast1.run.app",
 )
 
+# Mengizinkan domain HTTPS Vercel resmi untuk proyek FixIt (production & preview)
+# tanpa membuka akses wildcard (*) ke situs pihak ketiga sembarangan.
+VERCEL_FIXIT_ORIGIN_PATTERNS = (
+    re.compile(r"^https://fix[-a-z0-9]*\.vercel\.app$"),
+    re.compile(r"^https://[a-z0-9-]+-j13phantombyte[a-z0-9-]*\.vercel\.app$"),
+)
+
+_LOCAL_HOST_PATTERN = re.compile(r"^(?:127\.0\.0\.1|localhost)(?::(\d{1,5}))?$", re.IGNORECASE)
+
+_EXTRA_ALLOWED_ORIGINS: tuple[str, ...] = ()
+
+
+def set_extra_allowed_origins(origins: list[str] | tuple[str, ...]) -> None:
+    """Mendaftarkan origin tambahan secara aman dari argumen CLI."""
+    global _EXTRA_ALLOWED_ORIGINS
+    cleaned = tuple(o.strip().rstrip("/") for o in origins if o and o.strip())
+    _EXTRA_ALLOWED_ORIGINS = cleaned
+
 
 def get_allowed_origins() -> tuple[str, ...]:
     raw = os.getenv("FIXIT_AGENT_ALLOWED_ORIGINS", "").strip()
-    if not raw:
-        return DEFAULT_ALLOWED_ORIGINS
-    items = tuple(origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip())
-    return items or DEFAULT_ALLOWED_ORIGINS
+    base = DEFAULT_ALLOWED_ORIGINS
+    if raw:
+        env_items = tuple(origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip())
+        if env_items:
+            base = env_items
+    if _EXTRA_ALLOWED_ORIGINS:
+        merged = list(base)
+        for item in _EXTRA_ALLOWED_ORIGINS:
+            if item not in merged:
+                merged.append(item)
+        return tuple(merged)
+    return base
+
+
+def get_allowed_origin_regex() -> str | None:
+    """Regex origin Vercel untuk CORSMiddleware FastAPI (hanya aktif bila tidak dikunci env)."""
+    if os.getenv("FIXIT_AGENT_ALLOWED_ORIGINS", "").strip():
+        return None
+    return "|".join(p.pattern for p in VERCEL_FIXIT_ORIGIN_PATTERNS)
 
 
 def is_origin_allowed(origin: str | None) -> bool:
     if not origin:
         return False
     normalized = origin.strip().rstrip("/")
-    return normalized in get_allowed_origins()
+    if normalized in get_allowed_origins():
+        return True
+    if not os.getenv("FIXIT_AGENT_ALLOWED_ORIGINS", "").strip():
+        return any(pattern.match(normalized) for pattern in VERCEL_FIXIT_ORIGIN_PATTERNS)
+    return False
+
+
+def is_local_host_header(host_header: str | None, expected_port: int | None = None) -> bool:
+    """Melindungi server lokal dari serangan DNS rebinding lewat header Host."""
+    if not host_header:
+        return True
+    match = _LOCAL_HOST_PATTERN.match(host_header.strip())
+    if not match:
+        return False
+    port_str = match.group(1)
+    if expected_port is not None and port_str is not None:
+        return int(port_str) == expected_port
+    return True
 
 
 def generate_pairing_code(length: int = 6) -> str:
     return "".join(secrets.choice(PAIRING_ALPHABET) for _ in range(length))
+
+
+class LocalRateLimiter:
+    """Pembatas laju permintaan HTTP sliding-window in-memory untuk Agent lokal."""
+
+    def __init__(self, max_requests: int = 120, window_seconds: float = 60.0) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = Lock()
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._buckets[key]
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, int(self.window_seconds - (now - bucket[0])))
+                return False, retry_after
+            bucket.append(now)
+            return True, 0
 
 
 class PairingSessionManager:

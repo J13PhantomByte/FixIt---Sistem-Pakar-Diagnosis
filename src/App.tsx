@@ -120,7 +120,12 @@ export default function App() {
             />
           ) : null}
 
-          {route === 'agent' ? <AgentPage onOpenTools={() => navigate('alat')} /> : null}
+          {route === 'agent' ? (
+            <AgentPage
+              onOpenTools={() => navigate('alat')}
+              onOpenManualDiagnosis={() => handleStartDiagnosis(null)}
+            />
+          ) : null}
 
           {route === 'alat' ? <ToolsPage /> : null}
 

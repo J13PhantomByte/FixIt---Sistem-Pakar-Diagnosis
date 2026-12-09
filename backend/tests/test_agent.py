@@ -384,6 +384,94 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         self.assertFalse(_is_safe_github_asset_url("http://github.com/evil.exe"))
         self.assertFalse(_is_safe_github_asset_url("javascript:alert(1)"))
 
+    def test_08_health_system_info_vercel_pna_dns_rebinding_and_port_conflict(self) -> None:
+        from agent.main import _check_port_available
+        from agent.main import main as agent_main
+
+        collector = HardwareCollector(min_interval_seconds=0.1)
+        sessions = PairingSessionManager(initial_pairing_code="VERCEL1")
+        server = AgentHttpServer(("127.0.0.1", 0), collector, sessions)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        vercel_origin = "https://fix-it-sistem-pakar-diagnosis.vercel.app"
+
+        try:
+            # 1. GET /health sesuai kontrak sederhana & terstandar
+            code, health = _http_request(
+                f"{base}/health",
+                headers={"Origin": vercel_origin},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["service"], "FixIt Diagnostic Agent")
+            self.assertTrue(health["version"])
+
+            # 2. Preflight OPTIONS dari Vercel HTTPS dengan Private Network Access
+            preflight_req = urllib.request.Request(
+                f"{base}/health",
+                method="OPTIONS",
+                headers={
+                    "Origin": vercel_origin,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Private-Network": "true",
+                },
+            )
+            with urllib.request.urlopen(preflight_req, timeout=4.0) as resp:
+                self.assertEqual(resp.status, 204)
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), vercel_origin)
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+
+            # 3. Origin tidak dikenal ditolak pada GET maupun OPTIONS (403)
+            code, _ = _http_request(
+                f"{base}/health",
+                headers={"Origin": "https://attacker-phishing.vercel.app"},
+            )
+            self.assertEqual(code, 403)
+
+            # 4. Anti DNS rebinding: Header Host non-lokal ditolak 403
+            code, _ = _http_request(
+                f"{base}/health",
+                headers={"Host": f"evil-rebinding.example:{port}"},
+            )
+            self.assertEqual(code, 403)
+
+            # 5. GET /system-info menolak akses tanpa token, lalu mengizinkan setelah pairing
+            code, _ = _http_request(f"{base}/system-info")
+            self.assertEqual(code, 401)
+
+            code, paired = _http_request(
+                f"{base}/api/v1/pair",
+                method="POST",
+                body={"pairing_code": "VERCEL1", "consent_granted": True},
+                headers={"Origin": vercel_origin},
+            )
+            self.assertEqual(code, 200)
+            token = paired["session_token"]
+
+            code, sys_info = _http_request(
+                f"{base}/system-info",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Origin": vercel_origin,
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("system", sys_info)
+            self.assertIn("cpu", sys_info)
+            self.assertIn("ram", sys_info)
+            self.assertIn("storage", sys_info)
+
+            # 6. Konflik port dideteksi dengan aman (return code 1) tanpa silent fail
+            avail, _ = _check_port_available("127.0.0.1", port)
+            self.assertFalse(avail)
+            exit_code = agent_main(["--port", str(port), "--no-pause"])
+            self.assertEqual(exit_code, 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

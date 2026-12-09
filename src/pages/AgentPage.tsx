@@ -23,6 +23,7 @@ import type {
 
 interface AgentPageProps {
   onOpenTools: () => void;
+  onOpenManualDiagnosis?: () => void;
 }
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -55,21 +56,27 @@ function formatTimestamp(isoString: string | null): string {
 
 function getLifecycleLabel(state: AgentLifecycleState): {text: string; colorClass: string} {
   switch (state) {
+    case 'checking':
+      return {text: 'Memeriksa Agent...', colorClass: 'text-[#22D3EE]'};
+    case 'permission_required':
+      return {text: 'Izin / Pairing Diperlukan (Agent Siap)', colorClass: 'text-[#FBBF24]'};
     case 'connected':
-      return {text: 'Agent terhubung (Read-Only)', colorClass: 'text-[#34D399]'};
+      return {text: 'Agent Terhubung (Read-Only)', colorClass: 'text-[#34D399]'};
     case 'connecting':
       return {text: 'Menghubungkan ke Agent lokal...', colorClass: 'text-[#22D3EE]'};
     case 'scanning':
-      return {text: 'Memindai perangkat & menjalankan aturan...', colorClass: 'text-[#22D3EE]'};
+      return {text: 'Diagnosis Sedang Berjalan...', colorClass: 'text-[#22D3EE]'};
     case 'scan_completed':
-      return {text: 'Pemindaian selesai · Hasil tersedia', colorClass: 'text-[#34D399]'};
+      return {text: 'Diagnosis Selesai · Hasil Tersedia', colorClass: 'text-[#34D399]'};
+    case 'connection_failed':
+      return {text: 'Koneksi Agent Gagal', colorClass: 'text-[#FB7185]'};
     case 'scan_failed':
-      return {text: 'Pemindaian gagal', colorClass: 'text-[#FB7185]'};
+      return {text: 'Pemindaian Gagal', colorClass: 'text-[#FB7185]'};
     case 'disconnected':
-      return {text: 'Koneksi Agent terputus', colorClass: 'text-[#FBBF24]'};
+      return {text: 'Koneksi Agent Terputus', colorClass: 'text-[#FBBF24]'};
     case 'not_running':
     default:
-      return {text: 'Agent belum terpasang atau tidak berjalan', colorClass: 'text-[#94A3B8]'};
+      return {text: 'Agent Tidak Berjalan', colorClass: 'text-[#94A3B8]'};
   }
 }
 
@@ -95,7 +102,7 @@ function getBarColor(status: SensorStatus): string {
   return 'bg-[#14B8A6]';
 }
 
-export function AgentPage({onOpenTools}: AgentPageProps) {
+export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) {
   const detectedOs = useOsDetection();
 
   // Release / Download state
@@ -104,7 +111,7 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
   const [releaseError, setReleaseError] = useState<string | null>(null);
 
   // Agent connection & pairing state (session token stored only in React memory)
-  const [lifecycle, setLifecycle] = useState<AgentLifecycleState>('not_running');
+  const [lifecycle, setLifecycle] = useState<AgentLifecycleState>('checking');
   const [agentHealth, setAgentHealth] = useState<AgentHealthResponse | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [pairingCode, setPairingCode] = useState<string>('');
@@ -124,6 +131,12 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
   const [scanError, setScanError] = useState<string | null>(null);
 
   const resultRef = useRef<HTMLDivElement | null>(null);
+  const downloadSectionRef = useRef<HTMLElement | null>(null);
+  const sessionTokenRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    sessionTokenRef.current = sessionToken;
+  }, [sessionToken]);
 
   const loadReleases = useCallback(async (refresh = false) => {
     setReleaseLoading(true);
@@ -143,31 +156,44 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
   const probeAgentHealth = useCallback(async () => {
     setCheckingStatus(true);
     setConnectionError(null);
+    if (!sessionTokenRef.current) {
+      setLifecycle('checking');
+    }
     try {
       const health = await checkAgentHealth(DEFAULT_AGENT_BASE_URL);
       setAgentHealth(health);
       setConnectionMessage(
-        `Agent lokal v${health.agent_version} terdeteksi siap pada 127.0.0.1:47200 (${health.os_family}).`,
+        `Agent lokal v${health.agent_version} terdeteksi siap pada 127.0.0.1:47200 (${health.os_family}). Masukkan Kode Pairing & setujui izin untuk melanjutkan.`,
       );
-      if (!sessionToken) {
-        setLifecycle((prev) =>
-          prev === 'connected' || prev === 'scan_completed' ? prev : 'disconnected',
-        );
+      if (!sessionTokenRef.current) {
+        setLifecycle('permission_required');
       }
     } catch (err) {
       setAgentHealth(null);
       setSessionToken(null);
       setTelemetry(null);
-      setLifecycle('not_running');
-      setConnectionMessage(
-        err instanceof AgentClientError
-          ? err.message
-          : 'FixIt Diagnostic Agent belum berjalan di perangkat ini.',
-      );
+      if (err instanceof AgentClientError) {
+        const isFailure = err.reason !== 'unreachable';
+        setLifecycle(isFailure ? 'connection_failed' : 'not_running');
+        if (err.reason === 'forbidden') {
+          setConnectionError(
+            `${err.message} Jalankan Agent dengan origin website ini (${window.location.origin}).`,
+          );
+          setConnectionMessage(null);
+        } else if (err.reason === 'timeout') {
+          setConnectionError(err.message);
+          setConnectionMessage(null);
+        } else {
+          setConnectionMessage(err.message);
+        }
+      } else {
+        setLifecycle('not_running');
+        setConnectionMessage('FixIt Diagnostic Agent belum berjalan di perangkat ini.');
+      }
     } finally {
       setCheckingStatus(false);
     }
-  }, [sessionToken]);
+  }, []);
 
   useEffect(() => {
     void loadReleases(false);
@@ -247,7 +273,7 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
       setConnectionMessage(res.message);
       setPairingCode('');
     } catch (err) {
-      setLifecycle(agentHealth ? 'disconnected' : 'not_running');
+      setLifecycle(agentHealth ? 'permission_required' : 'connection_failed');
       setConnectionError(
         err instanceof AgentClientError
           ? err.message
@@ -320,7 +346,14 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
   };
 
   const lifecycleBadge = getLifecycleLabel(lifecycle);
-  const isConnected = Boolean(sessionToken) && lifecycle !== 'not_running';
+  const isConnected =
+    Boolean(sessionToken) &&
+    lifecycle !== 'not_running' &&
+    lifecycle !== 'connection_failed' &&
+    lifecycle !== 'checking';
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://fixit.vercel.app';
+  const isHttpsProduction = typeof window !== 'undefined' && window.location.protocol === 'https:';
 
   return (
     <div className="space-y-10">
@@ -372,7 +405,7 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
               onClick={() => void probeAgentHealth()}
               className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#263859] bg-[#182642] px-4 py-2 text-xs font-semibold text-[#F1F5F9] whitespace-nowrap shrink-0 hover:border-[#22D3EE] disabled:opacity-50"
             >
-              {checkingStatus ? 'Memeriksa...' : 'Periksa Status Agent'}
+              {checkingStatus ? 'Memeriksa...' : 'Coba Hubungkan Ulang'}
             </button>
 
             {isConnected ? (
@@ -406,6 +439,66 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
             className="mt-4 rounded-lg border border-[#FB7185]/50 bg-[#0A1120] px-4 py-3 text-sm text-[#FB7185]"
           >
             {connectionError}
+          </div>
+        ) : null}
+
+        {lifecycle === 'not_running' || lifecycle === 'connection_failed' ? (
+          <div className="mt-4 space-y-3 rounded-lg border border-[#FBBF24]/40 bg-[#0A1120] p-4 text-xs leading-relaxed text-[#CBD5E1]">
+            <p className="font-semibold text-[#FBBF24]">
+              Mengapa Agent lokal belum terhubung dari browser ini?
+            </p>
+            <p>
+              Server Vercel berjalan di cloud dan <strong>tidak</strong> menjalankan maupun
+              mengakses <code className="font-mono-tabular text-[#22D3EE]">127.0.0.1:47200</code>{' '}
+              secara jarak jauh. FixIt Diagnostic Agent harus dijalankan langsung di komputer
+              Windows/Linux/macOS yang sedang Anda pakai membuka website ini.
+            </p>
+            <ol className="space-y-1.5 pl-1">
+              <li>
+                1. Unduh dan jalankan{' '}
+                <code className="font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>{' '}
+                (atau jalankan <code className="font-mono-tabular">python -m agent.main</code>)
+                hingga tampil status <strong>BERJALAN</strong> dan Kode Pairing 6 karakter.
+              </li>
+              <li>
+                2. Verifikasi di PowerShell Windows:{' '}
+                <code className="font-mono-tabular text-[#E2E8F0]">
+                  Test-NetConnection 127.0.0.1 -Port 47200
+                </code>{' '}
+                harus bernilai{' '}
+                <code className="font-mono-tabular text-[#34D399]">TcpTestSucceeded : True</code>.
+              </li>
+              {isHttpsProduction ? (
+                <li>
+                  3. Karena website ini menggunakan HTTPS, izinkan permintaan browser ke jaringan
+                  lokal/loopback saat Chrome/Edge menampilkan prompt izin. Jika Anda memakai domain
+                  kustom, jalankan Agent dengan:{' '}
+                  <code className="font-mono-tabular text-[#22D3EE]">
+                    FixIt-Diagnostic-Agent.exe --allowed-origin {currentOrigin}
+                  </code>
+                </li>
+              ) : null}
+            </ol>
+            <div className="flex flex-wrap gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'})
+                }
+                className="inline-flex min-h-[38px] items-center rounded-lg border border-[#22D3EE]/50 bg-[#111C33] px-3 py-1.5 text-xs font-semibold text-[#22D3EE] hover:bg-[#182642]"
+              >
+                Lihat Panduan Unduh & Instalasi
+              </button>
+              {onOpenManualDiagnosis ? (
+                <button
+                  type="button"
+                  onClick={onOpenManualDiagnosis}
+                  className="inline-flex min-h-[38px] items-center rounded-lg border border-[#263859] bg-[#111C33] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#22D3EE]"
+                >
+                  Atau Gunakan Diagnosis Gejala Manual
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
 
@@ -852,6 +945,7 @@ export function AgentPage({onOpenTools}: AgentPageProps) {
 
       {/* D. Download & Installation Section (GitHub Releases) */}
       <section
+        ref={downloadSectionRef}
         aria-labelledby="download-agent-heading"
         className="rounded-xl border border-[#263859] bg-[#111C33] p-5 sm:p-6"
       >

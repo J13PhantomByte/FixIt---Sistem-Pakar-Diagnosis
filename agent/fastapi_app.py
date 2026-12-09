@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent.collectors.collector import HardwareCollector, detect_os_family
-from agent.security import PairingSessionManager, get_allowed_origins
+from agent.security import (
+    LocalRateLimiter,
+    PairingSessionManager,
+    is_local_host_header,
+    is_origin_allowed,
+)
 from agent.version import AGENT_NAME, AGENT_VERSION
 
 
@@ -33,13 +37,59 @@ def create_agent_fastapi_app(
         redoc_url=None,
     )
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=list(get_allowed_origins()),
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization"],
-    )
+    rate_limiter = LocalRateLimiter(max_requests=180, window_seconds=60.0)
+
+    def _apply_cors_pna_headers(request: Request, response: Response, include_cors: bool = True) -> None:
+        origin = request.headers.get("origin")
+        if include_cors and origin and is_origin_allowed(origin):
+            response.headers["Access-Control-Allow-Origin"] = origin.strip().rstrip("/")
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+            if request.headers.get("access-control-request-private-network", "").strip().lower() == "true":
+                response.headers["Access-Control-Allow-Private-Network"] = "true"
+            response.headers["Vary"] = "Origin, Access-Control-Request-Private-Network"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+
+    @app.middleware("http")
+    async def security_cors_pna_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if not is_local_host_header(request.headers.get("host")):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Header Host tidak valid untuk layanan lokal FixIt Agent."},
+                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+            )
+
+        origin = request.headers.get("origin")
+        if origin and not is_origin_allowed(origin):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Origin tidak diizinkan mengakses FixIt Diagnostic Agent."},
+                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+            )
+
+        if request.method == "OPTIONS":
+            preflight = Response(status_code=status.HTTP_204_NO_CONTENT)
+            _apply_cors_pna_headers(request, preflight)
+            return preflight
+
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        allowed, retry_after = rate_limiter.allow(client_ip)
+        if not allowed:
+            limited = JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Terlalu banyak permintaan ke Agent lokal. Coba lagi sebentar."},
+                headers={"Retry-After": str(retry_after)},
+            )
+            _apply_cors_pna_headers(request, limited)
+            return limited
+
+        response = await call_next(request)
+        _apply_cors_pna_headers(request, response)
+        return response
 
     def _require_token(authorization: str | None, token_query: str | None) -> str:
         token: str | None = None
@@ -54,6 +104,18 @@ def create_agent_fastapi_app(
             )
         assert token is not None
         return token
+
+    @app.get("/health")
+    def health_root() -> dict[str, object]:
+        return {
+            "status": "ok",
+            "service": AGENT_NAME,
+            "version": AGENT_VERSION,
+            "os_family": detect_os_family(),
+            "paired": session_manager.is_paired(),
+            "requires_pairing": True,
+            "read_only": True,
+        }
 
     @app.get("/api/v1/health")
     def health() -> dict[str, object]:
@@ -85,6 +147,7 @@ def create_agent_fastapi_app(
             "os_family": detect_os_family(),
         }
 
+    @app.get("/system-info")
     @app.get("/api/v1/telemetry")
     def telemetry(
         authorization: str | None = Header(default=None),
