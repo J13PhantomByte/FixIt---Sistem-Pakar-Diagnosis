@@ -91,8 +91,11 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
 
   if (selectedDetail) {
     const asDiagnosisResponse: DiagnosisResponse = {
+      diagnosis_id: selectedDetail.id,
+      timestamp: selectedDetail.created_at,
       history_id: selectedDetail.id,
       created_at: selectedDetail.created_at,
+      source_type: selectedDetail.source_type,
       status:
         selectedDetail.status === 'full_match' ||
         selectedDetail.status === 'partial_match' ||
@@ -103,10 +106,12 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
       category_id: selectedDetail.category_id,
       selected_symptoms: selectedDetail.selected_symptoms,
       unknown_symptoms: selectedDetail.unknown_symptoms,
+      evidence: selectedDetail.evidence,
+      unsupported_sensors: selectedDetail.unsupported_sensors,
       matched_rules: selectedDetail.matched_rules,
       inference_trace: selectedDetail.inference_trace,
       formula_explanation:
-        'Tingkat kecocokan dihitung dengan rumus: (Jumlah gejala pengguna yang memenuhi kondisi aturan / Total kondisi pada aturan) x 100%.',
+        'Tingkat kecocokan dihitung dengan rumus: (Jumlah gejala/fakta yang memenuhi kondisi aturan / Total kondisi pada aturan) x 100%.',
       summary_message: selectedDetail.summary_message,
     };
 
@@ -115,7 +120,7 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#263859] pb-4">
           <div>
             <p className="font-mono-tabular text-xs text-[#94A3B8]">
-              Arsip Riwayat · {formatDateTimeId(selectedDetail.created_at)}
+              Arsip Riwayat · {selectedDetail.source_type === 'telemetry' ? 'Telemetri Agent' : 'Input Manual'} · {formatDateTimeId(selectedDetail.created_at)}
             </p>
             <h1 className="mt-1 text-2xl font-bold text-[#F8FAFC]">Detail Riwayat Diagnosis</h1>
           </div>
@@ -148,9 +153,8 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
             Riwayat Diagnosis
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#CBD5E1]">
-            Daftar sesi diagnosis yang tersimpan pada basis data SQLite lokal. Fitur autentikasi akun
-            belum diterapkan pada versi ini sehingga seluruh catatan bersifat lokal pada perangkat
-            atau server yang berjalan.
+            Daftar sesi diagnosis manual maupun pemindaian Diagnostic Agent yang tersimpan pada
+            basis data SQLite lokal.
           </p>
         </div>
         <button
@@ -218,7 +222,11 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
                 <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs text-[#94A3B8]">
                   <span>{formatDateTimeId(item.created_at)}</span>
                   <span aria-hidden="true">·</span>
-                  <span>{item.symptom_count} gejala</span>
+                  <span className="text-[#14B8A6]">
+                    {item.source_type === 'telemetry' ? 'Telemetri Agent' : 'Input Manual'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{item.symptom_count} fakta/gejala</span>
                   <span aria-hidden="true">·</span>
                   <span>
                     {item.matched_rule_ids.length > 0
@@ -235,7 +243,7 @@ export function HistoryPage({onStartDiagnosis, onOpenTools}: HistoryPageProps) {
                   ) : null}
                 </div>
                 <h2 className="mt-1.5 text-base font-bold text-[#F8FAFC]">
-                  {item.top_conclusion ?? 'Belum Ada Kesimpulan Aturan'}
+                  {item.top_conclusion ?? 'Tidak Ada Aturan Cocok'}
                 </h2>
                 <p className="mt-1 line-clamp-2 text-sm text-[#CBD5E1]">{item.summary_message}</p>
               </div>

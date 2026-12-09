@@ -215,6 +215,35 @@ async function createApp(): Promise<void> {
     );
   });
 
+  app.post('/api/diagnose/telemetry', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'diagnose_telemetry',
+        consent_granted: body.consent_granted === true,
+        save_history: body.save_history ?? true,
+        telemetry: body.telemetry ?? null,
+      },
+      '/api/diagnose/telemetry',
+    );
+  });
+
+  app.get('/api/agent/releases', async (req, res) => {
+    const refresh = req.query.refresh === 'true' || req.query.refresh === '1';
+    const qs = refresh ? '?refresh=true' : '';
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'agent_releases',
+        refresh,
+      },
+      `/api/agent/releases${qs}`,
+    );
+  });
+
   app.get('/api/tools', async (req, res) => {
     const osFamily = typeof req.query.os_family === 'string' ? req.query.os_family : undefined;
     const qs = osFamily ? `?os_family=${encodeURIComponent(osFamily)}` : '';

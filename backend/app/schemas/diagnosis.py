@@ -83,6 +83,7 @@ class DiagnosisResponse(BaseModel):
 class HistorySummaryItem(BaseModel):
     id: str
     category_id: str | None
+    source_type: str = "manual"
     status: str
     symptom_count: int
     selected_symptoms: list[SymptomRef]
@@ -94,14 +95,26 @@ class HistorySummaryItem(BaseModel):
     created_at: str
 
 
+class EvidenceItem(BaseModel):
+    fact_id: str
+    component: str
+    observed: str
+    threshold: str
+    status: str
+
+
 class HistoryRecordDetail(BaseModel):
     id: str
     category_id: str | None
+    source_type: str = "manual"
     status: str
     selected_symptoms: list[SymptomRef]
     unknown_symptoms: list[str]
     matched_rules: list[MatchedRuleItem]
     inference_trace: list[str]
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    unsupported_sensors: list[str] = Field(default_factory=list)
+    telemetry_snapshot: dict[str, object] | None = None
     summary_message: str
     top_conclusion: str | None
     highest_match_pct: float

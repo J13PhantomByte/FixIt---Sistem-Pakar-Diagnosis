@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 
 from backend.app.config import get_settings
 from backend.app.engine.forward_chaining import run_forward_chaining
+from backend.app.engine.telemetry_mapper import diagnose_from_telemetry
 from backend.app.knowledge_base.data import CATEGORIES, DIAGNOSTIC_TOOLS, RULES, SYMPTOMS
 from backend.app.models.database import SQLiteDiagnosisRepository
 from backend.app.schemas.diagnosis import (
@@ -18,6 +19,8 @@ from backend.app.schemas.diagnosis import (
     HistoryRecordDetail,
     HistorySummaryItem,
 )
+from backend.app.schemas.telemetry import TelemetryDiagnosisRequest
+from backend.app.services.github_releases import get_latest_agent_release
 
 router = APIRouter(prefix="/api", tags=["FixIt Expert System"])
 
@@ -116,6 +119,34 @@ def diagnose(payload: DiagnosisRequest) -> dict[str, object]:
     result["history_id"] = history_id
     result["created_at"] = created_at
     return result
+
+
+@router.post("/diagnose/telemetry")
+def diagnose_telemetry(payload: TelemetryDiagnosisRequest) -> dict[str, object]:
+    telemetry_dict = payload.telemetry.model_dump()
+    result = diagnose_from_telemetry(telemetry_dict)
+
+    history_id: str | None = None
+    created_at: str | None = None
+    if payload.save_history:
+        repo = _get_repository()
+        saved = repo.save_diagnosis(
+            category_id=None,
+            result=result,
+            source_type="telemetry",
+            telemetry_snapshot=telemetry_dict,
+        )
+        history_id = saved["id"]
+        created_at = saved["created_at"]
+
+    result["history_id"] = history_id
+    result["created_at"] = created_at
+    return result
+
+
+@router.get("/agent/releases")
+def get_agent_releases(refresh: bool = Query(default=False)) -> dict[str, object]:
+    return get_latest_agent_release(force_refresh=refresh)
 
 
 @router.get("/tools")

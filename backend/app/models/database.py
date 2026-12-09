@@ -58,11 +58,15 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
                 CREATE TABLE IF NOT EXISTS diagnosis_history (
                     id TEXT PRIMARY KEY,
                     category_id TEXT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'manual',
                     status TEXT NOT NULL,
                     selected_symptoms_json TEXT NOT NULL,
                     unknown_symptoms_json TEXT NOT NULL,
                     matched_rules_json TEXT NOT NULL,
                     inference_trace_json TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '[]',
+                    unsupported_sensors_json TEXT NOT NULL DEFAULT '[]',
+                    telemetry_snapshot_json TEXT NULL,
                     summary_message TEXT NOT NULL,
                     top_conclusion TEXT NULL,
                     highest_match_pct REAL NOT NULL DEFAULT 0.0,
@@ -70,6 +74,20 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
                 );
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(diagnosis_history);").fetchall()
+            }
+            migrations = (
+                ("source_type", "TEXT NOT NULL DEFAULT 'manual'"),
+                ("evidence_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("unsupported_sensors_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("telemetry_snapshot_json", "TEXT NULL"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE diagnosis_history ADD COLUMN {col_name} {col_def};")
+
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_diagnosis_history_created_at
@@ -78,9 +96,15 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
             )
             conn.commit()
 
-    def save_diagnosis(self, category_id: str | None, result: dict[str, Any]) -> dict[str, Any]:
-        record_id = str(uuid.uuid4())
-        created_at = datetime.now(timezone.utc).isoformat()
+    def save_diagnosis(
+        self,
+        category_id: str | None,
+        result: dict[str, Any],
+        source_type: str = "manual",
+        telemetry_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        record_id = str(result.get("diagnosis_id") or uuid.uuid4())
+        created_at = str(result.get("timestamp") or datetime.now(timezone.utc).isoformat())
         matched_rules = result.get("matched_rules", [])
         top_rule = matched_rules[0] if matched_rules else None
         top_conclusion = top_rule["title"] if top_rule else None
@@ -92,25 +116,35 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
                 INSERT INTO diagnosis_history (
                     id,
                     category_id,
+                    source_type,
                     status,
                     selected_symptoms_json,
                     unknown_symptoms_json,
                     matched_rules_json,
                     inference_trace_json,
+                    evidence_json,
+                    unsupported_sensors_json,
+                    telemetry_snapshot_json,
                     summary_message,
                     top_conclusion,
                     highest_match_pct,
                     created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     record_id,
                     category_id,
+                    source_type,
                     result.get("status", "no_match"),
                     json.dumps(result.get("selected_symptoms", []), ensure_ascii=False),
                     json.dumps(result.get("unknown_symptoms", []), ensure_ascii=False),
                     json.dumps(matched_rules, ensure_ascii=False),
                     json.dumps(result.get("inference_trace", []), ensure_ascii=False),
+                    json.dumps(result.get("evidence", []), ensure_ascii=False),
+                    json.dumps(result.get("unsupported_sensors", []), ensure_ascii=False),
+                    json.dumps(telemetry_snapshot, ensure_ascii=False)
+                    if telemetry_snapshot is not None
+                    else None,
                     result.get("summary_message", ""),
                     top_conclusion,
                     highest_match_pct,
@@ -134,6 +168,7 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
                 SELECT
                     id,
                     category_id,
+                    source_type,
                     status,
                     selected_symptoms_json,
                     matched_rules_json,
@@ -156,6 +191,7 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
                 {
                     "id": row["id"],
                     "category_id": row["category_id"],
+                    "source_type": row["source_type"] or "manual",
                     "status": row["status"],
                     "symptom_count": len(selected_symptoms),
                     "selected_symptoms": selected_symptoms,
@@ -176,11 +212,15 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
                 SELECT
                     id,
                     category_id,
+                    source_type,
                     status,
                     selected_symptoms_json,
                     unknown_symptoms_json,
                     matched_rules_json,
                     inference_trace_json,
+                    evidence_json,
+                    unsupported_sensors_json,
+                    telemetry_snapshot_json,
                     summary_message,
                     top_conclusion,
                     highest_match_pct,
@@ -197,11 +237,19 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
         return {
             "id": row["id"],
             "category_id": row["category_id"],
+            "source_type": row["source_type"] or "manual",
             "status": row["status"],
             "selected_symptoms": json.loads(row["selected_symptoms_json"]),
             "unknown_symptoms": json.loads(row["unknown_symptoms_json"]),
             "matched_rules": json.loads(row["matched_rules_json"]),
             "inference_trace": json.loads(row["inference_trace_json"]),
+            "evidence": json.loads(row["evidence_json"] or "[]"),
+            "unsupported_sensors": json.loads(row["unsupported_sensors_json"] or "[]"),
+            "telemetry_snapshot": (
+                json.loads(row["telemetry_snapshot_json"])
+                if row["telemetry_snapshot_json"]
+                else None
+            ),
             "summary_message": row["summary_message"],
             "top_conclusion": row["top_conclusion"],
             "highest_match_pct": row["highest_match_pct"],

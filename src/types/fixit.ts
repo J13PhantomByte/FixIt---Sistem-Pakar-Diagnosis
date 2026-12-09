@@ -1,6 +1,17 @@
-export type AppRoute = 'beranda' | 'diagnosis' | 'alat' | 'riwayat';
+export type AppRoute = 'beranda' | 'diagnosis' | 'agent' | 'alat' | 'riwayat';
 
 export type OsFamily = 'windows' | 'macos' | 'linux';
+
+export type SensorStatus = 'normal' | 'warning' | 'critical' | 'unsupported' | 'unknown';
+
+export type AgentLifecycleState =
+  | 'not_running'
+  | 'connecting'
+  | 'connected'
+  | 'scanning'
+  | 'disconnected'
+  | 'scan_completed'
+  | 'scan_failed';
 
 export interface Category {
   id: string;
@@ -19,6 +30,14 @@ export interface SymptomRef {
   id: string;
   label: string;
   description?: string | null;
+}
+
+export interface EvidenceItem {
+  fact_id: string;
+  component: string;
+  observed: string;
+  threshold: string;
+  status: string;
 }
 
 export interface MatchedRule {
@@ -41,12 +60,18 @@ export interface MatchedRule {
 }
 
 export interface DiagnosisResponse {
+  diagnosis_id?: string | null;
+  timestamp?: string | null;
   history_id: string | null;
   created_at: string | null;
+  source_type?: string;
   status: 'full_match' | 'partial_match' | 'no_match' | 'no_valid_symptoms';
   category_id: string | null;
   selected_symptoms: SymptomRef[];
   unknown_symptoms: string[];
+  collected_facts?: string[];
+  evidence?: EvidenceItem[];
+  unsupported_sensors?: string[];
   matched_rules: MatchedRule[];
   inference_trace: string[];
   formula_explanation: string;
@@ -67,6 +92,7 @@ export interface DiagnosticTool {
 export interface HistorySummaryItem {
   id: string;
   category_id: string | null;
+  source_type?: string;
   status: string;
   symptom_count: number;
   selected_symptoms: SymptomRef[];
@@ -81,11 +107,15 @@ export interface HistorySummaryItem {
 export interface HistoryRecordDetail {
   id: string;
   category_id: string | null;
+  source_type?: string;
   status: string;
   selected_symptoms: SymptomRef[];
   unknown_symptoms: string[];
   matched_rules: MatchedRule[];
   inference_trace: string[];
+  evidence?: EvidenceItem[];
+  unsupported_sensors?: string[];
+  telemetry_snapshot?: HardwareSnapshot | null;
   summary_message: string;
   top_conclusion: string | null;
   highest_match_pct: number;
@@ -98,4 +128,109 @@ export interface RuleOverview {
   category_id: string;
   condition_ids: string[];
   severity: string;
+}
+
+export interface CpuTelemetry {
+  processor_name: string | null;
+  utilization_percent: number | null;
+  physical_cores: number | null;
+  logical_cores: number | null;
+  frequency_mhz: number | null;
+  temperature_celsius: number | null;
+  status: SensorStatus;
+  temperature_status: SensorStatus;
+}
+
+export interface RamTelemetry {
+  total_gb: number | null;
+  used_gb: number | null;
+  available_gb: number | null;
+  utilization_percent: number | null;
+  status: SensorStatus;
+}
+
+export interface StorageTelemetry {
+  disk_model: string | null;
+  mount_point: string;
+  total_gb: number | null;
+  used_gb: number | null;
+  available_gb: number | null;
+  utilization_percent: number | null;
+  status: SensorStatus;
+}
+
+export interface GpuTelemetry {
+  name: string | null;
+  utilization_percent: number | null;
+  temperature_celsius: number | null;
+  dedicated_memory_gb: number | null;
+  status: SensorStatus;
+}
+
+export interface BatteryTelemetry {
+  present: boolean;
+  percent: number | null;
+  charging: boolean | null;
+  health_percent: number | null;
+  status: SensorStatus;
+  health_status: SensorStatus;
+}
+
+export interface NetworkTelemetry {
+  connected: boolean;
+  active_adapter: string | null;
+  upload_kbps: number | null;
+  download_kbps: number | null;
+  status: SensorStatus;
+}
+
+export interface SystemTelemetry {
+  os_family: OsFamily | 'unknown';
+  os_name: string;
+  os_version: string;
+  hostname: string;
+  architecture: string;
+  uptime_seconds: number | null;
+}
+
+export interface HardwareSnapshot {
+  collected_at: string;
+  agent_version: string;
+  cpu: CpuTelemetry;
+  ram: RamTelemetry;
+  storage: StorageTelemetry;
+  gpu: GpuTelemetry;
+  battery: BatteryTelemetry;
+  network: NetworkTelemetry;
+  system: SystemTelemetry;
+}
+
+export interface AgentHealthResponse {
+  status: string;
+  agent_name: string;
+  agent_version: string;
+  os_family: OsFamily | 'unknown';
+  paired: boolean;
+  requires_pairing: boolean;
+  read_only: boolean;
+}
+
+export interface ReleaseAssetInfo {
+  name: string;
+  download_url: string;
+  size_bytes: number | null;
+}
+
+export interface AgentReleaseInfo {
+  published: boolean;
+  repo_url: string;
+  releases_page_url: string;
+  version: string;
+  tag_name: string | null;
+  published_at: string | null;
+  windows_installer: ReleaseAssetInfo | null;
+  windows_portable: ReleaseAssetInfo | null;
+  linux_status: string;
+  macos_status: string;
+  status_message: string;
 }

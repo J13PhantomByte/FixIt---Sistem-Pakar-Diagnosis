@@ -14,8 +14,13 @@ from typing import Any
 
 from backend.app.config import get_settings
 from backend.app.engine.forward_chaining import run_forward_chaining
+from backend.app.engine.telemetry_mapper import (
+    diagnose_from_telemetry,
+    validate_telemetry_payload_stdlib,
+)
 from backend.app.knowledge_base.data import CATEGORIES, DIAGNOSTIC_TOOLS, RULES, SYMPTOMS
 from backend.app.models.database import SQLiteDiagnosisRepository
+from backend.app.services.github_releases import get_latest_agent_release
 
 SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 UUID_PATTERN = re.compile(
@@ -112,6 +117,34 @@ def handle_command(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         result["history_id"] = history_id
         result["created_at"] = created_at
         return 200, result
+
+    if action == "diagnose_telemetry":
+        valid_ok, err_msg = validate_telemetry_payload_stdlib(payload)
+        if not valid_ok:
+            return 422, {"detail": err_msg or "Payload telemetri tidak valid."}
+
+        telemetry_dict = payload["telemetry"]
+        save_history = payload.get("save_history", True)
+        result = diagnose_from_telemetry(telemetry_dict)
+        history_id: str | None = None
+        created_at: str | None = None
+        if bool(save_history):
+            saved = repo.save_diagnosis(
+                category_id=None,
+                result=result,
+                source_type="telemetry",
+                telemetry_snapshot=telemetry_dict,
+            )
+            history_id = saved["id"]
+            created_at = saved["created_at"]
+
+        result["history_id"] = history_id
+        result["created_at"] = created_at
+        return 200, result
+
+    if action == "agent_releases":
+        refresh = bool(payload.get("refresh", False))
+        return 200, get_latest_agent_release(force_refresh=refresh)
 
     if action == "history_list":
         limit = payload.get("limit", 30)

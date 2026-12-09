@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+__pycache__/
+*.pyc
+.venv*/
+agent/build/
+agent/dist/
+agent/installer/Output/
+backend/data/*.db*

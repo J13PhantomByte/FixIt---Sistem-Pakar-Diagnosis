@@ -1,7 +1,9 @@
 import type {
+  AgentReleaseInfo,
   Category,
   DiagnosisResponse,
   DiagnosticTool,
+  HardwareSnapshot,
   HistoryRecordDetail,
   HistorySummaryItem,
   OsFamily,
@@ -110,6 +112,26 @@ export async function runDiagnosis(params: {
       save_history: params.saveHistory,
     }),
   });
+}
+
+export async function diagnoseTelemetry(params: {
+  consentGranted: boolean;
+  saveHistory: boolean;
+  telemetry: HardwareSnapshot;
+}): Promise<DiagnosisResponse> {
+  return requestJson<DiagnosisResponse>('/diagnose/telemetry', {
+    method: 'POST',
+    body: JSON.stringify({
+      consent_granted: params.consentGranted,
+      save_history: params.saveHistory,
+      telemetry: params.telemetry,
+    }),
+  });
+}
+
+export async function fetchAgentReleases(refresh = false): Promise<AgentReleaseInfo> {
+  const qs = refresh ? '?refresh=true' : '';
+  return requestJson<AgentReleaseInfo>(`/agent/releases${qs}`);
 }
 
 export async function fetchDiagnosticTools(osFamily?: OsFamily): Promise<DiagnosticTool[]> {

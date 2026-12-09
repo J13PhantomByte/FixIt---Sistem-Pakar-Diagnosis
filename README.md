@@ -1,148 +1,151 @@
-# FixIt: Sistem Pakar Diagnosis Komputer Berbasis Aturan (Rule-Based Expert System)
+# FixIt: Sistem Pakar Diagnosis Komputer & Diagnostic Agent
 
-FixIt adalah aplikasi web sistem pakar untuk mendiagnosis permasalahan komputer dan laptop berdasarkan gejala yang dialami pengguna. Seluruh proses inferensi menggunakan metode **Forward Chaining** dengan basis pengetahuan aturan `IF-THEN` di backend Python (bukan chatbot atau AI generatif).
+FixIt adalah aplikasi web sistem pakar untuk mendiagnosis permasalahan komputer dan laptop berdasarkan gejala pengguna maupun telemetri perangkat keras langsung dari **FixIt Diagnostic Agent**. Seluruh proses inferensi menggunakan metode **Forward Chaining** berbasis aturan `IF-THEN` di backend Python (bukan chatbot atau AI generatif).
 
 ## Arsitektur Sistem
 
-Aplikasi dipisahkan menjadi tiga lapisan utama:
-
 1. **Frontend (`src/` - React + Vite + TypeScript + Tailwind CSS)**
-   - Menangani antarmuka pengguna, pemilihan kategori dan gejala, validasi awal, tampilan hasil diagnosis, panduan alat bantu per sistem operasi, dan riwayat diagnosis.
-   - Tidak pernah menjalankan logika inferensi diagnosis di sisi klien.
+   - Halaman Beranda (`#beranda`), Diagnosis Gejala Manual (`#diagnosis`), Agent PC & Pemantauan Real-Time (`#agent`), Alat Bantu OS (`#alat`), dan Riwayat SQLite (`#riwayat`).
+   - Tidak menjalankan logika inferensi diagnosis di sisi klien.
 2. **Backend (`backend/app/` - Python + FastAPI + Pydantic)**
-   - Menjalankan mesin inferensi `forward_chaining.py` terhadap basis pengetahuan deklaratif `knowledge_base/data.py`.
-   - Menyediakan endpoint REST API tervalidasi Pydantic, pembatasan ukuran request, rate limiting, dan penanganan error aman.
-   - `server.ts` bertindak sebagai gateway preview terpadu: meneruskan request `/api/*` ke FastAPI (`PYTHON_API_URL`) apabila berjalan, atau memanggil modul Python `backend/app/cli_bridge.py` secara langsung.
-3. **Database (`SQLite` lokal + Skema `Supabase PostgreSQL`)**
-   - Pengembangan awal memakai SQLite (`backend/data/fixit.db`) dengan parameterized SQL.
-   - Kontrak abstrak `DiagnosisRepository` dan berkas `backend/app/models/supabase_schema.sql` disiapkan untuk migrasi ke Supabase PostgreSQL.
+   - Menjalankan mesin inferensi `forward_chaining.py` dan pemeta fakta telemetri `telemetry_mapper.py` terhadap basis pengetahuan deklaratif `knowledge_base/data.py` (`R01`-`R19`).
+   - Menyediakan endpoint REST `/api/diagnose`, `/api/diagnose/telemetry`, `/api/agent/releases`, dan `/api/history`.
+   - `server.ts` meneruskan `/api/*` ke FastAPI (`PYTHON_API_URL`) apabila berjalan, atau memanggil `python -m backend.app.cli_bridge` secara otomatis.
+3. **FixIt Diagnostic Agent (`agent/` - Python Lintas-Platform)**
+   - Layanan lokal **read-only** yang mengikat secara eksklusif ke `127.0.0.1:47200` (tidak pernah `0.0.0.0`).
+   - Memerlukan pairing eksplisit (Kode Pairing 6 karakter + persetujuan `consent_granted == true`), token sesi in-memory, pembatasan percobaan gagal (5x/menit), dan allowlist CORS eksplisit.
+   - Mengumpulkan data nyata CPU, RAM, penyimpanan, GPU, baterai, jaringan, dan info OS. Sensor yang tidak didukung OS/perangkat dikembalikan sebagai `null` dengan status `unsupported` tanpa nilai palsu.
+   - Menyediakan aliran pemantauan langsung Server-Sent Events (`/api/v1/stream`) setiap 2,5 detik.
+4. **Database (`SQLite` lokal + Skema `Supabase PostgreSQL`)**
+   - Menyimpan riwayat diagnosis manual maupun telemetri pada `backend/data/fixit.db` dengan parameterized SQL, lengkap dengan skema DDL migrasi `backend/app/models/supabase_schema.sql`.
 
 ## Struktur Folder
 
 ```text
 fixit/
+├── agent/                             # FixIt Diagnostic Agent (Windows utama, Linux/macOS siap)
+│   ├── collectors/
+│   │   ├── base.py                    # Tipe dataclass & klasifikasi ambang batas sensor
+│   │   ├── collector.py               # Orkestrator pengumpul metrik + caching aman
+│   │   ├── windows.py                 # Kolektor PowerShell CIM read-only (suhu, GPU, baterai, disk)
+│   │   ├── linux.py                   # Kolektor /proc & /sys Linux
+│   │   └── macos.py                   # Kolektor sysctl & pmset macOS
+│   ├── installer/
+│   │   └── fixit_agent.iss            # Skrip Inno Setup -> FixIt-Diagnostic-Agent-Setup.exe
+│   ├── build_windows.spec             # Konfigurasi PyInstaller -> FixIt-Diagnostic-Agent.exe
+│   ├── build_windows.bat              # Skrip build lokal di Windows 10/11
+│   ├── fastapi_app.py                 # Aplikasi FastAPI lokal untuk kemasan Windows .exe
+│   ├── local_server.py                # Server HTTP/SSE stdlib lokal untuk kompatibilitas lintas env
+│   ├── security.py                    # Manajemen pairing code, session token, CORS & rate limit
+│   ├── main.py                        # Entry point CLI (--port, --self-check, --pairing-code)
+│   └── requirements.txt               # Dependensi Agent (psutil, fastapi, uvicorn, pyinstaller)
 ├── backend/
 │   ├── app/
-│   │   ├── api/
-│   │   │   └── routes.py              # Endpoint REST FastAPI
+│   │   ├── api/routes.py              # Endpoint REST FastAPI
 │   │   ├── engine/
-│   │   │   └── forward_chaining.py    # Mesin inferensi Forward Chaining (tanpa eval/exec)
-│   │   ├── knowledge_base/
-│   │   │   └── data.py                # Basis pengetahuan deklaratif (Kategori, Gejala, Aturan, Alat OS)
+│   │   │   ├── forward_chaining.py    # Mesin inferensi Forward Chaining
+│   │   │   └── telemetry_mapper.py    # Pemetaan telemetri -> fakta gejala & bukti
+│   │   ├── knowledge_base/data.py     # Kategori, Gejala (G01-G30, T01-T14), Aturan (R01-R19)
 │   │   ├── models/
-│   │   │   ├── database.py            # Repositori SQLite berparameter & abstraksi DB
-│   │   │   └── supabase_schema.sql    # Skema DDL siap migrasi ke Supabase PostgreSQL
-│   │   ├── schemas/
-│   │   │   └── diagnosis.py           # Skema validasi Pydantic v2
-│   │   ├── cli_bridge.py              # Bridge stdlib Python untuk eksekusi mesin langsung
-│   │   ├── config.py                  # Konfigurasi environment variables
-│   │   └── main.py                    # Entry point FastAPI + CORS + Rate Limiter
-│   ├── tests/
-│   │   └── test_diagnosis.py          # 11 skenario pengujian fungsional & keamanan
-│   └── requirements.txt
-├── src/
-│   ├── components/
-│   │   ├── DiagnosisResultView.tsx    # Tampilan hasil diagnosis, alasan, rumus, dan jejak inferensi
-│   │   ├── ForwardChainingDiagram.tsx # Skema interaktif alur IF-THEN di halaman beranda
-│   │   └── Navbar.tsx                 # Navigasi 3-zona + menu mobile aksesibel
-│   ├── hooks/
-│   │   └── useOsDetection.ts          # Deteksi OS klien (Windows/macOS/Linux) dengan fallback manual
-│   ├── pages/
-│   │   ├── DiagnosisPage.tsx          # Halaman pemilihan kategori & gejala + validasi
-│   │   ├── HistoryPage.tsx            # Halaman riwayat diagnosis SQLite
-│   │   ├── LandingPage.tsx            # Halaman beranda & alur kerja sistem
-│   │   └── ToolsPage.tsx              # Panduan alat bantu diagnosis resmi per OS
-│   ├── services/
-│   │   └── api.ts                     # Klien HTTP aman dengan timeout & validasi URL HTTPS
-│   ├── types/
-│   │   └── fixit.ts                   # Definisi tipe TypeScript
-│   ├── App.tsx
-│   └── index.css
-├── server.ts                          # Server gateway Express + Vite
-├── .env.example
-├── DESIGN.md
-└── package.json
+│   │   │   ├── database.py            # Repositori SQLite & migrasi kolom otomatis
+│   │   │   └── supabase_schema.sql    # Skema PostgreSQL Supabase
+│   │   ├── schemas/                   # Validasi Pydantic v2 (diagnosis & telemetry)
+│   │   ├── services/github_releases.py# Pemeriksa aset resmi GitHub Releases (tanpa tautan palsu)
+│   │   └── cli_bridge.py              # Bridge stdlib Python untuk gateway server.ts
+│   └── tests/
+│       ├── test_diagnosis.py          # Pengujian sistem pakar gejala manual & keamanan
+│       └── test_agent.py              # Pengujian Agent, server lokal, telemetri & rilis GitHub
+├── .github/workflows/
+│   └── release-agent.yml              # GitHub Actions (windows-latest) build & rilis .exe + SHA256
+├── src/                               # Antarmuka Web React + Vite + Tailwind
+└── server.ts                          # Gateway Express + Vite
 ```
 
-## Panduan Instalasi & Menjalankan di Windows 10 (Tanpa Docker)
+## Panduan Menjalankan di Windows 10/11 (Tanpa Docker)
 
-Prasyarat:
-- Python 3.10 atau lebih baru (`python --version`)
-- Node.js 18 atau lebih baru (`node --version`)
-
-### 1. Siapkan Konfigurasi Environment
-Salin file `.env.example` menjadi `.env`:
+### 1. Menjalankan Website & Backend FixIt
 ```bat
 copy .env.example .env
-```
-
-### 2. Menjalankan Backend Python (FastAPI)
-Buka terminal Command Prompt atau PowerShell di folder root proyek:
-```bat
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r backend\requirements.txt
 uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
 ```
-API FastAPI akan aktif di `http://127.0.0.1:8000` (dokumentasi interaktif mode development: `http://127.0.0.1:8000/docs`).
-
-### 3. Menjalankan Frontend (React + Vite)
-Buka terminal kedua di folder root proyek:
+Pada terminal kedua:
 ```bat
 npm install
 npm run dev
 ```
-Buka browser Google Chrome ke `http://localhost:3000`.
-Gateway `server.ts` akan meneruskan permintaan `/api/*` ke FastAPI (`PYTHON_API_URL=http://127.0.0.1:8000`), atau secara otomatis menggunakan `python -m backend.app.cli_bridge` apabila server FastAPI terpisah belum dijalankan.
+Buka `http://localhost:3000`.
 
-### 4. Menjalankan Pengujian Backend
+### 2. Menjalankan FixIt Diagnostic Agent dari Sumber Python
+Pada terminal terpisah:
 ```bat
-python -m unittest backend/tests/test_diagnosis.py -v
+pip install -r agent\requirements.txt
+python -m agent.main
 ```
-Atau menggunakan pytest:
+Perintah pemeriksaan cepat satu kali tanpa menjalankan server:
 ```bat
-pytest backend/tests/test_diagnosis.py -v
+python -m agent.main --self-check
 ```
 
-## Dokumentasi API
+### 3. Membangun Executable Windows (`.exe`) Secara Lokal atau via GitHub Actions
+Karena kompilasi biner Windows PE memerlukan lingkungan Windows, `.exe` dibangun pada sistem Windows menggunakan PyInstaller dan Inno Setup:
 
+1. **Build Lokal di Windows 10/11**:
+   ```bat
+   agent\build_windows.bat
+   ```
+   Hasil build:
+   - `agent\dist\FixIt-Diagnostic-Agent.exe` (portabel)
+   - `agent\installer\Output\FixIt-Diagnostic-Agent-Setup.exe` (installer, jika Inno Setup terpasang)
+
+2. **Rilis Otomatis GitHub Releases**:
+   Push perubahan ke repositori `https://github.com/J13PhantomByte/FixIt---Sistem-Pakar-Diagnosis` lalu buat tag rilis:
+   ```bash
+   git tag v1.0.0
+   git push origin v1.0.0
+   ```
+   Workflow `.github/workflows/release-agent.yml` akan otomatis menguji kode, mem-build `FixIt-Diagnostic-Agent.exe` & `FixIt-Diagnostic-Agent-Setup.exe` di runner `windows-latest`, membuat `SHA256SUMS.txt`, dan mempublikasikan asetnya ke halaman GitHub Releases sehingga muncul langsung di halaman **Agent PC** pada web FixIt.
+
+### 4. Menjalankan Pengujian Otomatis
+```bash
+python -m unittest backend/tests/test_diagnosis.py backend/tests/test_agent.py -v
+```
+
+## Dokumentasi Endpoint API
+
+### Backend Web FixIt (`/api/*`)
 | Method | Endpoint | Deskripsi |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Status mesin pakar dan jumlah kategori, gejala, serta aturan |
-| `GET` | `/api/categories` | Daftar seluruh kategori masalah komputer |
-| `GET` | `/api/symptoms?category_id=` | Daftar gejala (opsional filter berdasarkan `category_id`) |
-| `GET` | `/api/rules/overview` | Ringkasan ID aturan, judul, dan kondisi pada basis pengetahuan |
-| `POST` | `/api/diagnose` | Menjalankan inferensi Forward Chaining (`symptom_ids`, `category_id`, `save_history`) |
-| `GET` | `/api/tools?os_family=` | Daftar alat bantu diagnosis resmi (`windows`, `macos`, atau `linux`) |
-| `GET` | `/api/history?limit=30` | Daftar ringkasan riwayat diagnosis dari SQLite |
-| `GET` | `/api/history/{id}` | Detail lengkap satu riwayat diagnosis |
-| `DELETE` | `/api/history/{id}` | Menghapus satu entri riwayat diagnosis |
+| `GET` | `/api/categories` | Daftar kategori masalah komputer |
+| `GET` | `/api/symptoms?category_id=` | Daftar gejala manual |
+| `GET` | `/api/rules/overview` | Ringkasan ID aturan, judul, dan kondisi |
+| `POST` | `/api/diagnose` | Inferensi Forward Chaining dari gejala manual |
+| `POST` | `/api/diagnose/telemetry` | Pemetaan telemetri perangkat keras -> Forward Chaining + bukti sensor |
+| `GET` | `/api/agent/releases` | Status rilis resmi `.exe` dari GitHub Releases API |
+| `GET` | `/api/tools?os_family=` | Panduan alat bantu diagnosis resmi per OS |
+| `GET` / `DELETE` | `/api/history` & `/api/history/{id}` | Manajemen riwayat diagnosis SQLite |
 
-## Dokumentasi Basis Pengetahuan & Metode Forward Chaining
+### FixIt Diagnostic Agent Lokal (`http://127.0.0.1:47200/api/v1/*`)
+| Method | Endpoint | Autentikasi | Deskripsi |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/health` | Publik (lokal) | Status kesiapan Agent, versi, OS, dan status pairing |
+| `POST` | `/api/v1/pair` | Kode Pairing + Consent | Menghubungkan sesi web dan menerbitkan token sesi in-memory |
+| `GET` | `/api/v1/telemetry` | Bearer Token | Mengambil snapshot telemetri terbaru |
+| `GET` | `/api/v1/stream` | Bearer / Query Token | Aliran Server-Sent Events (SSE) setiap 2,5 detik |
+| `POST` | `/api/v1/scan` | Bearer Token | Memaksa pemindaian sensor terbaru sebelum dikirim ke backend |
+| `POST` | `/api/v1/disconnect` | Bearer Token | Memutus sesi dan menghapus token in-memory |
 
-- **Rumus Tingkat Kecocokan**:
-  `Tingkat Kecocokan = (Jumlah Kondisi Terpenuhi / Total Kondisi Aturan) x 100%`
-  Nilai ini merupakan ukuran deterministik pemenuhan syarat aturan IF-THEN, bukan probabilitas statistik atau tingkat kepastian teknis absolut.
-- **Ambang Batas**:
-  Aturan dinyatakan **Terpenuhi Penuh** pada kecocokan `100%`, dan **Terpenuhi Sebagian** apabila minimal `50%` kondisi terpenuhi. Gejala tunggal yang kurang dari 50% syarat aturan tidak akan memicu kesimpulan semu.
-- **Daftar Aturan (`backend/app/knowledge_base/data.py`)**:
-  - `R01`: Penggunaan Memori (RAM) Berlebihan (`G01, G02, G03`)
-  - `R02`: Overheating dan Sistem Pendinginan Terhambat (`G06, G07, G08, G09`)
-  - `R03`: Kegagalan Booting Sistem Operasi atau Media Penyimpanan (`G10, G11, G12`)
-  - `R04`: Gangguan Driver atau Modul Adapter Wi-Fi (`G14, G15, G16`)
-  - `R05`: Sistem Sering Mengalami Freeze atau Hang Total (`G17, G18, G04`)
-  - `R06`: Blue Screen (BSOD) atau Kernel Panic Pasca Perubahan Sistem (`G19, G20, G02`)
-  - `R07`: Ruang Penyimpanan Penuh dan Penurunan Performa Disk (`G01, G04, G05, G13`)
-  - `R08`: Degradasi Baterai atau Gangguan Jalur Daya (`G21, G22`)
-  - `R09`: Gangguan Driver Grafis atau Kartu Video GPU (`G23, G24`)
-  - `R10`: Kegagalan Output Perangkat Audio Sistem (`G25, G26`)
-  - `R11`: Kerusakan Berkas Sistem atau Konflik Pustaka Aplikasi (`G27, G28`)
-  - `R12`: Gangguan Konfigurasi IP Ethernet atau Resolusi DNS (`G29, G30, G16`)
+## Aturan Basis Pengetahuan (`R01` - `R19`)
 
-## Praktik Keamanan yang Diterapkan
-
-- Validasi skema ketat menggunakan Pydantic v2 (`extra="forbid"`, batas maksimal 15 gejala per request, regex whitelist ID).
-- Mesin inferensi murni menggunakan pencocokan himpunan (`set`) dan sama sekali tidak menggunakan `eval()` atau `exec()`.
-- Seluruh query SQLite menggunakan parameterized SQL (`?` placeholders).
-- Pembatasan ukuran request (`32 KB`), rate limiting sliding-window pada endpoint mutasi (`POST`/`DELETE`), dan header keamanan dasar (`X-Content-Type-Options: nosniff`).
-- Tidak ada secret key di frontend; tidak ada rendering HTML mentah (`dangerouslySetInnerHTML`); seluruh tautan eksternal alat bantu divalidasi berprotokol `https://`.
+- **Aturan Gejala Manual (`R01` - `R12`)**: RAM berlebih, overheating, kegagalan boot, adapter Wi-Fi, system freeze, BSOD, penyimpanan penuh, degradasi baterai, driver GPU, output audio, berkas sistem rusak, dan konfigurasi IP/DNS.
+- **Aturan Telemetri Agent (`R13` - `R19`)**:
+  - `R13`: Beban CPU & RAM Tinggi Bersamaan (`T01, G02`)
+  - `R14`: Penyimpanan Kritis Disertai Tekanan Memori (`G05, T04`)
+  - `R15`: Overheating dan Thermal Throttling CPU (`G06, T13`)
+  - `R16`: Kejenuhan Beban Tinggi CPU & Penyimpanan (`T02, T06`)
+  - `R17`: Overheating dan Beban Tinggi GPU (`T08, T09`)
+  - `R18`: Degradasi Kapasitas Baterai Parah (`T10, T11`)
+  - `R19`: Kehilangan Konektivitas dan Adapter Jaringan (`T12, T14`)

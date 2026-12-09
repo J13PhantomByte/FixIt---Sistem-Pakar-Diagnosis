@@ -265,6 +265,73 @@ SYMPTOMS: tuple[Symptom, ...] = (
         description="Browser menampilkan pesan seperti DNS_PROBE_FINISHED atau alamat server tidak ditemukan.",
         category_ids=("jaringan",),
     ),
+    # Fakta Telemetri Perangkat Keras (dihasilkan secara deterministik dari FixIt Diagnostic Agent)
+    Symptom(
+        id="T01",
+        label="Utilisasi CPU sangat tinggi (mencapai >= 85%)",
+        description="Beban pemrosesan CPU berada pada tingkat kritis atau mendekati kapasitas maksimal.",
+        category_ids=("performa",),
+    ),
+    Symptom(
+        id="T02",
+        label="Utilisasi CPU meningkat (>= 75%)",
+        description="Prosesor bekerja cukup berat secara berkelanjutan.",
+        category_ids=("performa",),
+    ),
+    Symptom(
+        id="T04",
+        label="Utilisasi RAM meningkat (>= 75%)",
+        description="Memori fisik mulai padat dan mendekati ambang batas swap.",
+        category_ids=("performa",),
+    ),
+    Symptom(
+        id="T06",
+        label="Kapasitas ruang penyimpanan terpakai >= 80%",
+        description="Ruang bebas pada drive utama mulai menipis di bawah 20%.",
+        category_ids=("performa",),
+    ),
+    Symptom(
+        id="T08",
+        label="Suhu GPU terukur tinggi (>= 85 derajat Celsius)",
+        description="Sensor suhu kartu grafis melewati ambang batas beban termal aman.",
+        category_ids=("suhu_daya", "tampilan_audio"),
+    ),
+    Symptom(
+        id="T09",
+        label="Utilisasi GPU sangat tinggi (>= 90%)",
+        description="Kartu grafis sedang memproses beban grafis atau komputasi maksimal.",
+        category_ids=("tampilan_audio", "performa"),
+    ),
+    Symptom(
+        id="T10",
+        label="Kesehatan baterai (Battery Health) terukur <= 60%",
+        description="Kapasitas pengisian penuh baterai sudah jauh menurun dibanding kapasitas desain pabrik.",
+        category_ids=("suhu_daya",),
+    ),
+    Symptom(
+        id="T11",
+        label="Baterai berada di bawah 15% dalam kondisi tidak terhubung ke charger",
+        description="Daya tersisa sangat rendah dan berisiko mati mendadak.",
+        category_ids=("suhu_daya",),
+    ),
+    Symptom(
+        id="T12",
+        label="Status konektivitas jaringan terputus (disconnected)",
+        description="Perangkat tidak memiliki koneksi jaringan aktif saat pemindaian dilakukan.",
+        category_ids=("jaringan",),
+    ),
+    Symptom(
+        id="T13",
+        label="Frekuensi CPU terukur rendah (<= 1200 MHz) saat beban CPU tinggi",
+        description="Indikasi penurunan kecepatan clock (throttling) akibat panas atau pembatasan daya.",
+        category_ids=("suhu_daya", "performa"),
+    ),
+    Symptom(
+        id="T14",
+        label="Tidak ada adapter jaringan aktif yang terdeteksi pada sistem",
+        description="Antarmuka jaringan fisik maupun nirkabel berada dalam status nonaktif atau tidak ditemukan.",
+        category_ids=("jaringan",),
+    ),
 )
 
 
@@ -499,6 +566,131 @@ RULES: tuple[Rule, ...] = (
         ),
         severity="sedang",
         derived_fact="F_NETWORK_DNS_FAULT",
+    ),
+    Rule(
+        id="R13",
+        title="Beban CPU dan Memori (RAM) Tinggi Secara Bersamaan",
+        category_id="performa",
+        conditions=("T01", "G02"),
+        conclusion="Prosesor dan memori fisik sama-sama mengalami kejenuhan beban oleh proses aktif yang berjalan bersamaan.",
+        explanation=(
+            "Kombinasi utilisasi CPU >= 85% dan RAM >= 85% menandakan perangkat tidak hanya kehabisan memori cepat, "
+            "tetapi juga mengalami antrean eksekusi instruksi tinggi yang memicu kelambatan menyeluruh."
+        ),
+        solutions=(
+            "Periksa proses dengan konsumsi CPU dan memori terbesar menggunakan Task Manager / Resource Monitor (Windows) atau htop (Linux).",
+            "Tutup aplikasi berat yang berjalan bersamaan (misalnya browser dengan puluhan tab, editor video, atau mesin virtual) secara bertahap.",
+            "Tinjau daftar aplikasi Startup yang otomatis berjalan dan nonaktifkan utilitas latar belakang yang tidak diperlukan.",
+            "Lakukan pemindaian sistem dengan antivirus bawaan (Windows Security) apabila terdapat proses asing yang terus memakan CPU tinggi.",
+        ),
+        severity="tinggi",
+        derived_fact="F_RESOURCE_CONTENTION",
+    ),
+    Rule(
+        id="R14",
+        title="Kapasitas Penyimpanan Kritis dan Tekanan Memori",
+        category_id="performa",
+        conditions=("G05", "T04"),
+        conclusion="Ruang disk utama hampir habis (< 10% tersisa) sementara penggunaan RAM meningkat (>= 75%), sehingga membatasi ruang file swap sistem.",
+        explanation=(
+            "Ketika kapasitas penyimpanan terpakai >= 90% dan penggunaan RAM >= 75%, sistem operasi tidak memiliki "
+            "ruang memadai untuk pagefile/swap serta berkas sementara, sehingga respons sistem menurun tajam."
+        ),
+        solutions=(
+            "Tinjau penggunaan ruang penyimpanan pada drive utama (Local Disk C: atau partisi root) melalui Storage Settings.",
+            "Hapus berkas sementara (Temp), isi Recycle Bin/Trash, dan berkas installer lama secara manual.",
+            "Pindahkan dokumen, foto, dan arsip video berukuran besar ke penyimpanan eksternal atau partisi lain.",
+            "Sisakan ruang kosong minimal 15% hingga 20% dari total kapasitas drive agar sistem operasi dan memori virtual bekerja stabil.",
+        ),
+        severity="tinggi",
+        derived_fact="F_STORAGE_MEMORY_PRESSURE",
+    ),
+    Rule(
+        id="R15",
+        title="Indikasi Thermal Throttling pada Prosesor",
+        category_id="suhu_daya",
+        conditions=("G06", "T13"),
+        conclusion="Prosesor menurunkan frekuensi kerja (throttling) karena suhu melampaui batas aman (>= 85 derajat Celsius).",
+        explanation=(
+            "Terdeteksinya suhu tinggi bersamaan dengan penurunan frekuensi clock di bawah 1200 MHz saat beban tinggi "
+            "menunjukkan mekanisme proteksi termal aktif untuk mencegah kerusakan perangkat keras."
+        ),
+        solutions=(
+            "Pastikan laptop diletakkan di permukaan datar dan keras agar saluran udara masuk dan keluar tidak tertutup.",
+            "Periksa dan bersihkan debu pada kisi ventilasi serta bilah kipas pendingin menggunakan udara bertekanan.",
+            "Pantau suhu inti prosesor dengan HWiNFO (Windows) atau lm-sensors (Linux) selama beberapa menit.",
+            "Jika suhu tetap tinggi saat beban ringan, jadwalkan pembersihan internal dan penggantian thermal paste oleh teknisi.",
+        ),
+        severity="tinggi",
+        derived_fact="F_CPU_THERMAL_THROTTLING",
+    ),
+    Rule(
+        id="R16",
+        title="Beban Termal Ganda pada CPU dan Kartu Grafis (GPU)",
+        category_id="suhu_daya",
+        conditions=("G06", "T08", "T09"),
+        conclusion="Sirkulasi pendinginan sistem tidak mampu membuang panas gabungan dari beban berat CPU dan GPU.",
+        explanation=(
+            "Suhu CPU dan GPU sama-sama >= 85 derajat Celsius disertai beban GPU >= 90% menunjukkan sistem pendingin bekerja di batas kapasitasnya."
+        ),
+        solutions=(
+            "Kurangi beban grafis sementara (turunkan resolusi atau batas frame rate aplikasi 3D/render).",
+            "Gunakan cooling pad atau tinggikan bagian belakang laptop untuk memperbaiki aliran udara di bawah sasis.",
+            "Periksa apakah seluruh kipas pendingin berputar normal dan bebas dari hambatan debu.",
+        ),
+        severity="tinggi",
+        derived_fact="F_DUAL_THERMAL_LOAD",
+    ),
+    Rule(
+        id="R17",
+        title="Ruang Penyimpanan Utama Mendekati Batas Penuh",
+        category_id="performa",
+        conditions=("G05", "T06"),
+        conclusion="Kapasitas penyimpanan utama terpakai >= 90% (tersisa <= 10%), yang berisiko menggagalkan pembaruan sistem dan memperlambat operasi tulis disk.",
+        explanation=(
+            "Ambang batas peringatan (>= 80%) dan kritis (>= 90%) sama-sama terlampaui pada partisi sistem utama."
+        ),
+        solutions=(
+            "Periksa folder berkapasitas besar (Downloads, dokumen proyek, cache aplikasi) sebelum menghapus berkas.",
+            "Jalankan Disk Cleanup / Storage Sense bawaan sistem operasi untuk membersihkan cache sistem dengan aman.",
+            "Tinjau daftar aplikasi terpasang dan hapus perangkat lunak besar yang tidak lagi dibutuhkan.",
+        ),
+        severity="sedang",
+        derived_fact="F_CRITICAL_DISK_USAGE",
+    ),
+    Rule(
+        id="R18",
+        title="Degradasi Kesehatan Baterai dan Kondisi Daya Rendah",
+        category_id="suhu_daya",
+        conditions=("T10", "T11"),
+        conclusion="Kapasitas penuh baterai terukur menurun (<= 60% kapasitas awal) dan saat ini berada pada level daya kritis tanpa pengisian.",
+        explanation=(
+            "Kombinasi Battery Health <= 60% dan persentase daya di bawah 15% saat tidak diisi memperbesar risiko perangkat mati mendadak."
+        ),
+        solutions=(
+            "Segera sambungkan adaptor charger resmi untuk mencegah kehilangan data akibat shutdown mendadak.",
+            "Periksa laporan detail baterai (powercfg /batteryreport di Windows) untuk memastikan tingkat keausan sel.",
+            "Pertimbangkan penggantian unit baterai dengan suku cadang resmi apabila daya tahan sudah sangat singkat.",
+        ),
+        severity="sedang",
+        derived_fact="F_BATTERY_HEALTH_LOW",
+    ),
+    Rule(
+        id="R19",
+        title="Konektivitas Jaringan Terputus dan Tidak Ada Adapter Aktif",
+        category_id="jaringan",
+        conditions=("T12", "T14"),
+        conclusion="Tidak ada antarmuka jaringan (Wi-Fi maupun Ethernet) yang terdeteksi aktif untuk menyambungkan perangkat ke jaringan.",
+        explanation=(
+            "Status jaringan terputus bersamaan dengan tidak adanya adapter aktif menunjukkan fitur jaringan dalam kondisi nonaktif, Airplane Mode aktif, atau driver adapter mengalami kendala."
+        ),
+        solutions=(
+            "Periksa apakah Airplane Mode aktif atau sakelar fisik Wi-Fi pada laptop dalam posisi mati.",
+            "Pastikan kabel LAN terpasang dengan baik jika menggunakan koneksi kabel, atau aktifkan kembali adapter di Network Connections / Device Manager.",
+            "Lakukan pemindaian ulang driver jaringan apabila adapter bertanda peringatan.",
+        ),
+        severity="sedang",
+        derived_fact="F_NO_ACTIVE_NETWORK",
     ),
 )
 

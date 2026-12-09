@@ -9,6 +9,7 @@ interface NavbarProps {
 const NAV_ITEMS: {route: AppRoute; label: string}[] = [
   {route: 'beranda', label: 'Beranda'},
   {route: 'diagnosis', label: 'Diagnosis'},
+  {route: 'agent', label: 'Agent PC'},
   {route: 'alat', label: 'Alat Bantu'},
   {route: 'riwayat', label: 'Riwayat'},
 ];

@@ -7,6 +7,7 @@ interface LandingPageProps {
   categoriesError: string | null;
   onRetryCategories: () => void;
   onStartDiagnosis: (categoryId?: string | null) => void;
+  onOpenAgent: () => void;
   onOpenTools: () => void;
 }
 
@@ -19,9 +20,9 @@ const WORKFLOW_STEPS = [
   },
   {
     number: '02',
-    title: 'Tandai Gejala yang Dialami',
+    title: 'Tandai Gejala atau Hubungkan Agent',
     detail:
-      'Centang kondisi nyata yang terlihat pada komputer Anda. Anda dapat memilih lebih dari satu gejala sekaligus.',
+      'Centang gejala secara manual atau jalankan FixIt Diagnostic Agent untuk membaca telemetri CPU, RAM, disk, dan suhu.',
   },
   {
     number: '03',
@@ -43,6 +44,7 @@ export function LandingPage({
   categoriesError,
   onRetryCategories,
   onStartDiagnosis,
+  onOpenAgent,
   onOpenTools,
 }: LandingPageProps) {
   return (
@@ -57,12 +59,12 @@ export function LandingPage({
             Diagnosis Masalah Komputer Secara Terstruktur dan Transparan
           </h1>
           <p className="mt-4 max-w-xl text-base leading-relaxed text-[#CBD5E1]">
-            FixIt membantu Anda melacak penyebab gangguan laptop maupun PC berdasarkan gejala nyata.
-            Seluruh kesimpulan diturunkan oleh mesin aturan IF-THEN di backend Python dengan alasan
-            yang dapat diperiksa, bukan jawaban acak chatbot.
+            FixIt membantu Anda melacak penyebab gangguan laptop maupun PC berdasarkan gejala nyata
+            atau pembacaan perangkat keras langsung melalui FixIt Diagnostic Agent. Seluruh
+            kesimpulan diturunkan oleh mesin aturan IF-THEN di backend Python.
           </p>
 
-          <div className="mt-8 flex flex-wrap items-center gap-4">
+          <div className="mt-8 flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={() => onStartDiagnosis(null)}
@@ -72,10 +74,17 @@ export function LandingPage({
             </button>
             <button
               type="button"
+              onClick={onOpenAgent}
+              className="inline-flex min-h-[48px] items-center justify-center rounded-lg border border-[#22D3EE]/50 bg-[#0D212F] px-5 py-3 text-sm font-semibold text-[#22D3EE] whitespace-nowrap shrink-0 transition-colors hover:bg-[#182642]"
+            >
+              Monitor & Agent PC
+            </button>
+            <button
+              type="button"
               onClick={onOpenTools}
               className="inline-flex min-h-[48px] items-center justify-center rounded-lg border border-[#263859] bg-[#111C33] px-5 py-3 text-sm font-medium text-[#E2E8F0] whitespace-nowrap shrink-0 transition-colors hover:border-[#22D3EE] hover:text-[#F8FAFC]"
             >
-              Lihat Alat Bantu OS
+              Alat Bantu OS
             </button>
           </div>
         </div>

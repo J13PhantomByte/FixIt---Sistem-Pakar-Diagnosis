@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useState} from 'react';
 import {Navbar} from './components/Navbar';
+import {AgentPage} from './pages/AgentPage';
 import {DiagnosisPage} from './pages/DiagnosisPage';
 import {HistoryPage} from './pages/HistoryPage';
 import {LandingPage} from './pages/LandingPage';
@@ -10,7 +11,13 @@ import type {AppRoute, Category} from './types/fixit';
 function routeFromHash(): AppRoute {
   if (typeof window === 'undefined') return 'beranda';
   const hash = window.location.hash.replace('#', '').trim().toLowerCase();
-  if (hash === 'diagnosis' || hash === 'alat' || hash === 'riwayat' || hash === 'beranda') {
+  if (
+    hash === 'diagnosis' ||
+    hash === 'agent' ||
+    hash === 'alat' ||
+    hash === 'riwayat' ||
+    hash === 'beranda'
+  ) {
     return hash;
   }
   return 'beranda';
@@ -78,6 +85,7 @@ export default function App() {
             categoriesError={categoriesError}
             onRetryCategories={() => void loadCategories()}
             onStartDiagnosis={handleStartDiagnosis}
+            onOpenAgent={() => navigate('agent')}
             onOpenTools={() => navigate('alat')}
           />
         ) : null}
@@ -90,6 +98,8 @@ export default function App() {
             onOpenTools={() => navigate('alat')}
           />
         ) : null}
+
+        {route === 'agent' ? <AgentPage onOpenTools={() => navigate('alat')} /> : null}
 
         {route === 'alat' ? <ToolsPage /> : null}
 
@@ -126,6 +136,16 @@ export default function App() {
               className="hover:text-[#F8FAFC]"
             >
               Diagnosis
+            </a>
+            <a
+              href="#agent"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate('agent');
+              }}
+              className="hover:text-[#F8FAFC]"
+            >
+              Agent PC
             </a>
             <a
               href="#alat"

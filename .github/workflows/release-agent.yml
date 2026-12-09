@@ -1,0 +1,78 @@
+name: Build & Release Windows Diagnostic Agent
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag rilis (contoh: v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-agent:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install -r agent/requirements.txt
+
+      - name: Run automated backend and agent tests
+        run: |
+          python -m unittest backend/tests/test_diagnosis.py backend/tests/test_agent.py -v
+
+      - name: Build FixIt-Diagnostic-Agent.exe with PyInstaller
+        run: |
+          pyinstaller --clean --noconfirm agent/build_windows.spec --distpath agent/dist --workpath agent/build
+
+      - name: Verify portable executable exists and runs --self-check
+        shell: pwsh
+        run: |
+          $exePath = "agent/dist/FixIt-Diagnostic-Agent.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Executable tidak ditemukan: $exePath"
+          }
+          & $exePath --self-check
+
+      - name: Install Inno Setup and compile Windows installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" agent/installer/fixit_agent.iss
+          $setupPath = "agent/dist/FixIt-Diagnostic-Agent-Setup.exe"
+          if (-not (Test-Path $setupPath)) {
+            throw "Installer tidak ditemukan: $setupPath"
+          }
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          Get-FileHash agent/dist/FixIt-Diagnostic-Agent.exe, agent/dist/FixIt-Diagnostic-Agent-Setup.exe -Algorithm SHA256 |
+            Format-Table -AutoSize | Out-String | Set-Content -Encoding UTF8 agent/dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release with executable assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          name: "FixIt Diagnostic Agent ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            agent/dist/FixIt-Diagnostic-Agent-Setup.exe
+            agent/dist/FixIt-Diagnostic-Agent.exe
+            agent/dist/SHA256SUMS.txt

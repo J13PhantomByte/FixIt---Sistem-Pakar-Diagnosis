@@ -40,6 +40,23 @@ export function DiagnosisResultView({
                       : 'Tidak Ada Aturan Cocok'}
                 </strong>
               </span>
+              {result.diagnosis_id ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>ID: {result.diagnosis_id.slice(0, 8)}</span>
+                </>
+              ) : null}
+              {result.timestamp || result.created_at ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {new Intl.DateTimeFormat('id-ID', {
+                      dateStyle: 'medium',
+                      timeStyle: 'short',
+                    }).format(new Date(result.timestamp || result.created_at || ''))}
+                  </span>
+                </>
+              ) : null}
               {result.history_id ? (
                 <>
                   <span aria-hidden="true">·</span>
@@ -73,10 +90,53 @@ export function DiagnosisResultView({
           </div>
         </div>
 
-        {/* Selected symptoms summary */}
+        {/* Evidence from hardware telemetry when applicable */}
+        {result.evidence && result.evidence.length > 0 ? (
+          <div className="mt-6 border-t border-[#263859] pt-5">
+            <h3 className="text-sm font-semibold text-[#F1F5F9]">
+              Bukti Telemetri Perangkat Keras ({result.evidence.length})
+            </h3>
+            <div className="mt-3 overflow-x-auto rounded-lg border border-[#263859] bg-[#0A1120]">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#263859] text-[#94A3B8]">
+                    <th className="px-3.5 py-2.5 font-medium">Fakta</th>
+                    <th className="px-3.5 py-2.5 font-medium">Komponen</th>
+                    <th className="px-3.5 py-2.5 font-medium">Nilai Terukur</th>
+                    <th className="px-3.5 py-2.5 font-medium">Ambang Batas</th>
+                    <th className="px-3.5 py-2.5 font-medium">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#263859] text-[#E2E8F0]">
+                  {result.evidence.map((item, idx) => (
+                    <tr key={`${item.fact_id}-${idx}`}>
+                      <td className="px-3.5 py-2.5 font-mono-tabular font-semibold text-[#14B8A6]">
+                        {item.fact_id}
+                      </td>
+                      <td className="px-3.5 py-2.5">{item.component}</td>
+                      <td className="px-3.5 py-2.5 font-mono-tabular">{item.observed}</td>
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[#94A3B8]">
+                        {item.threshold}
+                      </td>
+                      <td
+                        className={`px-3.5 py-2.5 font-mono-tabular font-semibold ${
+                          item.status === 'critical' ? 'text-[#FB7185]' : 'text-[#FBBF24]'
+                        }`}
+                      >
+                        {item.status === 'critical' ? 'Kritis' : 'Peringatan'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Selected symptoms / facts summary */}
         <div className="mt-6 border-t border-[#263859] pt-5">
           <h3 className="text-sm font-semibold text-[#F1F5F9]">
-            Ringkasan Gejala yang Anda Pilih ({result.selected_symptoms.length})
+            Ringkasan Gejala & Fakta Teridentifikasi ({result.selected_symptoms.length})
           </h3>
           {result.selected_symptoms.length > 0 ? (
             <ul className="mt-3 grid gap-2 sm:grid-cols-2">
@@ -92,6 +152,17 @@ export function DiagnosisResultView({
                 </li>
               ))}
             </ul>
+          ) : (
+            <p className="mt-2 text-xs text-[#94A3B8]">
+              Tidak ada fakta gejala kritis atau peringatan yang terpicu dari pembacaan sensor.
+            </p>
+          )}
+
+          {result.unsupported_sensors && result.unsupported_sensors.length > 0 ? (
+            <p className="mt-3 text-xs text-[#94A3B8]">
+              Sensor tidak tersedia / tidak didukung pada perangkat ini:{' '}
+              {result.unsupported_sensors.join(', ')}.
+            </p>
           ) : null}
 
           {result.unknown_symptoms.length > 0 ? (
