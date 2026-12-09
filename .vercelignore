@@ -1,0 +1,10 @@
+.venv*
+__pycache__/
+*.pyc
+node_modules/
+dist/
+backend/data/*.db*
+agent/build/
+agent/dist/
+.env
+.env.local

@@ -8,6 +8,8 @@ PostgreSQL (Supabase) tanpa mengubah router API maupun mesin inferensi.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
 import uuid
 from abc import ABC, abstractmethod
@@ -15,6 +17,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+_logger = logging.getLogger("fixit.database")
+_warned_ephemeral_vercel = False
 
 
 class DiagnosisRepository(ABC):
@@ -41,7 +46,15 @@ class SQLiteDiagnosisRepository(DiagnosisRepository):
     """Implementasi SQLite untuk pengembangan dan penggunaan lokal Windows."""
 
     def __init__(self, db_path: Path) -> None:
+        global _warned_ephemeral_vercel
         self.db_path = db_path
+        if os.getenv("VERCEL") == "1" and not _warned_ephemeral_vercel:
+            _warned_ephemeral_vercel = True
+            _logger.warning(
+                "FixIt berjalan di Vercel dengan SQLite (%s) yang bersifat sementara (/tmp). "
+                "Hubungkan DATABASE_URL ke Supabase PostgreSQL untuk penyimpanan riwayat permanen.",
+                db_path,
+            )
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
