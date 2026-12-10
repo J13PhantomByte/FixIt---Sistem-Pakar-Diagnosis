@@ -248,3 +248,86 @@ export interface AgentReleaseInfo {
   macos_status: string;
   status_message: string;
 }
+
+export interface CloudUser {
+  id: string;
+  email: string;
+  display_name: string;
+  role: string;
+  created_at: string;
+}
+
+export interface CloudAuthResponse {
+  user: CloudUser;
+  access_token: string;
+  expires_at: string;
+}
+
+export interface CloudDevice {
+  id: string;
+  user_id: string;
+  device_name: string;
+  os_family: string;
+  os_name: string;
+  os_version: string;
+  architecture: string;
+  hostname: string;
+  agent_version: string;
+  status: 'active' | 'revoked' | string;
+  paired_at: string;
+  last_seen_at: string;
+  last_sync_at: string | null;
+  revoked_at: string | null;
+  diagnoses_count?: number;
+}
+
+export interface CloudPairingCodeResponse {
+  pairing_code: string;
+  expires_at: string;
+  expires_in_seconds: number;
+  device_label: string | null;
+}
+
+export interface CloudSyncStatusResponse {
+  scope?: string;
+  total_devices: number;
+  active_devices: number;
+  total_synced_diagnoses: number;
+  last_synced_at: string | null;
+  devices: CloudDevice[];
+}
+
+export interface CloudDiagnosisSummary {
+  id: string;
+  device_id: string;
+  device_name: string;
+  device_os_name: string;
+  hostname: string;
+  category_id: string | null;
+  source_type: string;
+  status: string;
+  agent_version: string | null;
+  knowledge_base_version: string | null;
+  symptom_count: number;
+  selected_symptoms: SymptomRef[];
+  matched_rule_count: number;
+  matched_rule_ids: string[];
+  top_conclusion: string | null;
+  highest_match_pct: number;
+  summary_message: string;
+  diagnosed_at: string;
+  synced_at: string;
+  created_at: string;
+}
+
+export interface CloudDiagnosisDetail extends CloudDiagnosisSummary {
+  diagnosis_id: string;
+  unknown_symptoms: string[];
+  collected_facts: string[];
+  evidence: EvidenceItem[];
+  unsupported_sensors: string[];
+  telemetry_snapshot: HardwareSnapshot | null;
+  matched_rules: MatchedRule[];
+  inference_trace: string[];
+  formula_explanation: string;
+}

@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from backend.app.api.cloud_routes import cloud_router
 from backend.app.api.routes import router as api_router
 from backend.app.config import get_settings
 
@@ -73,7 +74,7 @@ def create_app() -> FastAPI:
         allow_origins=list(settings.allowed_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Authorization", "X-Idempotency-Key"],
     )
 
     @app.middleware("http")
@@ -139,6 +140,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(api_router)
+    app.include_router(cloud_router)
     return app
 
 

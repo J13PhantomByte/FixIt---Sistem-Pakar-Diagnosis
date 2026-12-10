@@ -2,7 +2,7 @@ import {lazy, Suspense, useCallback, useEffect, useState} from 'react';
 import {Navbar} from './components/Navbar';
 import {LandingPage} from './pages/LandingPage';
 import {ApiError, fetchCategories} from './services/api';
-import type {AppRoute, Category} from './types/fixit';
+import type {AppRoute, Category, CloudUser} from './types/fixit';
 
 const DiagnosisPage = lazy(() =>
   import('./pages/DiagnosisPage').then((mod) => ({default: mod.DiagnosisPage})),
@@ -49,6 +49,8 @@ export default function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [categoriesLoading, setCategoriesLoading] = useState<boolean>(true);
   const [categoriesError, setCategoriesError] = useState<string | null>(null);
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
+  const [cloudAccessToken, setCloudAccessToken] = useState<string | null>(null);
 
   const loadCategories = useCallback(async () => {
     setCategoriesLoading(true);
@@ -124,6 +126,16 @@ export default function App() {
             <AgentPage
               onOpenTools={() => navigate('alat')}
               onOpenManualDiagnosis={() => handleStartDiagnosis(null)}
+              cloudUser={cloudUser}
+              cloudAccessToken={cloudAccessToken}
+              onCloudAuthenticated={(user, token) => {
+                setCloudUser(user);
+                setCloudAccessToken(token);
+              }}
+              onCloudLoggedOut={() => {
+                setCloudUser(null);
+                setCloudAccessToken(null);
+              }}
             />
           ) : null}
 
@@ -133,6 +145,9 @@ export default function App() {
             <HistoryPage
               onStartDiagnosis={() => handleStartDiagnosis(null)}
               onOpenTools={() => navigate('alat')}
+              cloudUser={cloudUser}
+              cloudAccessToken={cloudAccessToken}
+              onOpenAgentHub={() => navigate('agent')}
             />
           ) : null}
         </Suspense>

@@ -14,6 +14,8 @@ hidden_imports = (
     + collect_submodules("sniffio")
     + collect_submodules("psutil")
     + collect_submodules("agent")
+    + collect_submodules("backend.app.knowledge_base")
+    + collect_submodules("backend.app.engine")
 )
 
 a = Analysis(

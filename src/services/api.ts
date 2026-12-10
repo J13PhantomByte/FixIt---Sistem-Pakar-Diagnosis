@@ -11,7 +11,7 @@ import type {
   Symptom,
 } from '../types/fixit';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api';
+const API_BASE = (import.meta.env?.VITE_API_BASE_URL as string | undefined) || '/api';
 
 export class ApiError extends Error {
   status: number;

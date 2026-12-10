@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+KNOWLEDGE_BASE_VERSION = "2026.12.1"
+
 
 @dataclass(frozen=True)
 class Category:

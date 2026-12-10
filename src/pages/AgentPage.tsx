@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {CloudSyncSection} from '../components/CloudSyncSection';
 import {DiagnosisResultView} from '../components/DiagnosisResultView';
 import {useOsDetection} from '../hooks/useOsDetection';
 import {
@@ -16,6 +17,7 @@ import type {
   AgentHealthResponse,
   AgentLifecycleState,
   AgentReleaseInfo,
+  CloudUser,
   DiagnosisResponse,
   HardwareSnapshot,
   SensorStatus,
@@ -24,6 +26,10 @@ import type {
 interface AgentPageProps {
   onOpenTools: () => void;
   onOpenManualDiagnosis?: () => void;
+  cloudUser?: CloudUser | null;
+  cloudAccessToken?: string | null;
+  onCloudAuthenticated?: (user: CloudUser, accessToken: string) => void;
+  onCloudLoggedOut?: () => void;
 }
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -118,7 +124,14 @@ function getBarColor(status: SensorStatus): string {
   return 'bg-[#14B8A6]';
 }
 
-export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) {
+export function AgentPage({
+  onOpenTools,
+  onOpenManualDiagnosis,
+  cloudUser = null,
+  cloudAccessToken = null,
+  onCloudAuthenticated,
+  onCloudLoggedOut,
+}: AgentPageProps) {
   const detectedOs = useOsDetection();
 
   // Release / Download state
@@ -431,21 +444,31 @@ export function AgentPage({onOpenTools, onOpenManualDiagnosis}: AgentPageProps) 
       {/* Header */}
       <div className="border-b border-[#263859] pb-6">
         <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
-          FixIt Diagnostic Agent · Pemantauan Real-Time & Diagnosis Telemetri
+          FixIt Diagnostic Agent · Diagnosis Lokal & Sinkronisasi Cloud
         </p>
         <h1 className="mt-2 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">
           Agent Diagnostik & Pemantauan Perangkat Keras
         </h1>
         <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[#CBD5E1]">
-          Browser tidak dapat membaca sensor suhu, RAM, atau disk secara langsung. Jalankan FixIt
-          Diagnostic Agent secara lokal (mode baca-saja di{' '}
-          <code className="font-mono-tabular text-[#22D3EE]">127.0.0.1:47200</code>) lalu hubungkan
-          ke halaman ini untuk melihat kondisi nyata perangkat dan menjalankan diagnosis aturan
-          Forward Chaining.
+          FixIt Diagnostic Agent menjalankan pengumpulan telemetri dan mesin aturan Forward Chaining
+          secara lokal di komputer Anda, lalu menyinkronkan hasilnya melalui HTTPS ke Dashboard
+          Cloud ini—atau dapat dipantau langsung secara lokal pada{' '}
+          <code className="font-mono-tabular text-[#22D3EE]">127.0.0.1:47200</code>.
         </p>
       </div>
 
-      {/* A. Connection Management & Pairing */}
+      {/* 0. Cloud Sync Device Hub (Primary Production Integration — No Localhost Required) */}
+      {onCloudAuthenticated && onCloudLoggedOut ? (
+        <CloudSyncSection
+          cloudUser={cloudUser}
+          cloudAccessToken={cloudAccessToken}
+          onAuthenticated={onCloudAuthenticated}
+          onLoggedOut={onCloudLoggedOut}
+          onOpenTools={onOpenTools}
+        />
+      ) : null}
+
+      {/* A. Connection Management & Pairing (Direct Local Loopback Mode) */}
       <section
         aria-labelledby="connection-heading"
         className="rounded-xl border border-[#263859] bg-[#111C33] p-5 sm:p-6"

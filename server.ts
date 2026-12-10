@@ -12,9 +12,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
-const MAX_BODY_BYTES = 32 * 1024;
+const MAX_BODY_BYTES = 128 * 1024;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_WRITES = 30;
+const RATE_LIMIT_MAX_WRITES = 60;
 const PYTHON_API_URL = process.env.PYTHON_API_URL || '';
 
 const writeBuckets = new Map<string, number[]>();
@@ -110,11 +110,19 @@ async function tryFastApiForward(
     }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1500);
+    const forwardHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (typeof req.headers.authorization === 'string') {
+      forwardHeaders.Authorization = req.headers.authorization;
+    }
+    const idemHeader = req.headers['x-idempotency-key'];
+    if (typeof idemHeader === 'string') {
+      forwardHeaders['X-Idempotency-Key'] = idemHeader;
+    }
     const response = await fetch(url.toString(), {
       method: req.method,
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers: forwardHeaders,
       body: req.method === 'POST' ? JSON.stringify(req.body ?? {}) : undefined,
       signal: controller.signal,
     });
@@ -169,7 +177,7 @@ async function createApp(): Promise<void> {
       next: NextFunction,
     ) => {
       if (err?.type === 'entity.too.large' || err?.status === 413) {
-        res.status(413).json({detail: 'Ukuran payload permintaan melebihi batas maksimum 32 KB.'});
+        res.status(413).json({detail: 'Ukuran payload permintaan melebihi batas maksimum 128 KB.'});
         return;
       }
       if (err instanceof SyntaxError && 'body' in err) {
@@ -308,6 +316,197 @@ async function createApp(): Promise<void> {
       res,
       {action: 'history_delete', record_id: recordId},
       `/api/history/${encodeURIComponent(recordId)}`,
+    );
+  });
+
+  // --- Cloud Sync & Auth API (/api/v1/*) ---
+
+  app.post('/api/v1/auth/register', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_auth_register',
+        email: body.email ?? '',
+        password: body.password ?? '',
+        display_name: body.display_name ?? '',
+      },
+      '/api/v1/auth/register',
+    );
+  });
+
+  app.post('/api/v1/auth/login', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_auth_login',
+        email: body.email ?? '',
+        password: body.password ?? '',
+      },
+      '/api/v1/auth/login',
+    );
+  });
+
+  app.post('/api/v1/auth/logout', async (req, res) => {
+    await dispatchBackend(
+      req,
+      res,
+      {action: 'cloud_auth_logout', auth_header: req.headers.authorization ?? null},
+      '/api/v1/auth/logout',
+    );
+  });
+
+  app.get('/api/v1/auth/me', async (req, res) => {
+    await dispatchBackend(
+      req,
+      res,
+      {action: 'cloud_auth_me', auth_header: req.headers.authorization ?? null},
+      '/api/v1/auth/me',
+    );
+  });
+
+  app.post('/api/v1/devices/pairing-code', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_devices_pairing_code',
+        auth_header: req.headers.authorization ?? null,
+        device_label: body.device_label ?? null,
+      },
+      '/api/v1/devices/pairing-code',
+    );
+  });
+
+  app.post('/api/v1/auth/device/pair', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_devices_pair',
+        ...body,
+      },
+      '/api/v1/auth/device/pair',
+    );
+  });
+
+  app.post('/api/v1/devices/register', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_devices_register',
+        auth_header: req.headers.authorization ?? null,
+        ...body,
+      },
+      '/api/v1/devices/register',
+    );
+  });
+
+  app.get('/api/v1/devices', async (req, res) => {
+    await dispatchBackend(
+      req,
+      res,
+      {action: 'cloud_devices_list', auth_header: req.headers.authorization ?? null},
+      '/api/v1/devices',
+    );
+  });
+
+  app.post('/api/v1/devices/disconnect', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_devices_disconnect',
+        auth_header: req.headers.authorization ?? null,
+        device_id: body.device_id ?? null,
+      },
+      '/api/v1/devices/disconnect',
+    );
+  });
+
+  app.post('/api/v1/diagnoses', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const idem = req.headers['x-idempotency-key'];
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_diagnoses_create',
+        auth_header: req.headers.authorization ?? null,
+        idempotency_key: typeof idem === 'string' ? idem : null,
+        body,
+      },
+      '/api/v1/diagnoses',
+    );
+  });
+
+  app.get('/api/v1/diagnoses', async (req, res) => {
+    const deviceId = typeof req.query.device_id === 'string' ? req.query.device_id : undefined;
+    const limitRaw = typeof req.query.limit === 'string' ? req.query.limit : '30';
+    const qsParams = new URLSearchParams({limit: limitRaw});
+    if (deviceId) qsParams.set('device_id', deviceId);
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_diagnoses_list',
+        auth_header: req.headers.authorization ?? null,
+        device_id: deviceId ?? null,
+        limit: limitRaw,
+      },
+      `/api/v1/diagnoses?${qsParams.toString()}`,
+    );
+  });
+
+  app.get('/api/v1/diagnoses/:id', async (req, res) => {
+    const diagnosisId = req.params.id;
+    await dispatchBackend(
+      req,
+      res,
+      {
+        action: 'cloud_diagnoses_detail',
+        auth_header: req.headers.authorization ?? null,
+        diagnosis_id: diagnosisId,
+      },
+      `/api/v1/diagnoses/${encodeURIComponent(diagnosisId)}`,
+    );
+  });
+
+  app.get('/api/v1/sync/status', async (req, res) => {
+    await dispatchBackend(
+      req,
+      res,
+      {action: 'cloud_sync_status', auth_header: req.headers.authorization ?? null},
+      '/api/v1/sync/status',
     );
   });
 

@@ -75,7 +75,7 @@ def get_settings() -> Settings:
         database_url=os.getenv("DATABASE_URL"),
         allowed_origins=_parse_origins(os.getenv("FIXIT_ALLOWED_ORIGINS")),
         max_symptoms_per_request=_parse_int(os.getenv("FIXIT_MAX_SYMPTOMS_PER_REQUEST"), 15),
-        max_request_bytes=_parse_int(os.getenv("FIXIT_MAX_REQUEST_BYTES"), 32768),
+        max_request_bytes=_parse_int(os.getenv("FIXIT_MAX_REQUEST_BYTES"), 131072),
         rate_limit_requests=_parse_int(os.getenv("FIXIT_RATE_LIMIT_REQUESTS"), 30),
         rate_limit_window_seconds=_parse_int(os.getenv("FIXIT_RATE_LIMIT_WINDOW_SECONDS"), 60),
     )

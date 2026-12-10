@@ -23,13 +23,22 @@ if not getattr(sys, "frozen", False):
         sys.path.insert(0, _REPO_ROOT)
 
 from agent.collectors.collector import HardwareCollector  # noqa: E402
+from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis  # noqa: E402
 from agent.local_server import AgentHttpServer  # noqa: E402
+from agent.local_store import LocalDiagnosisStore  # noqa: E402
 from agent.security import (  # noqa: E402
     PairingSessionManager,
     get_allowed_origins,
     set_extra_allowed_origins,
 )
+from agent.sync_client import (  # noqa: E402
+    DEFAULT_CLOUD_API_URL,
+    BackgroundSyncWorker,
+    CloudSyncClient,
+)
 from agent.version import AGENT_NAME, AGENT_VERSION, DEFAULT_HOST, DEFAULT_PORT  # noqa: E402
+from agent.windows_tray import WindowsTrayController, set_windows_autostart  # noqa: E402
+from backend.app.knowledge_base.data import KNOWLEDGE_BASE_VERSION  # noqa: E402
 
 
 def _get_log_file_path() -> Path:
@@ -96,6 +105,65 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-pause",
         action="store_true",
         help="Jangan menahan jendela konsol saat terjadi error startup (untuk skrip/CI).",
+    )
+    parser.add_argument(
+        "--pair-cloud",
+        type=str,
+        default=None,
+        help="Pasangkan Agent ini ke akun website FixIt menggunakan kode pairing cloud.",
+    )
+    parser.add_argument(
+        "--cloud-url",
+        type=str,
+        default=os.getenv("FIXIT_CLOUD_API_URL", DEFAULT_CLOUD_API_URL),
+        help=f"URL backend cloud FixIt (default: {DEFAULT_CLOUD_API_URL}).",
+    )
+    parser.add_argument(
+        "--device-name",
+        type=str,
+        default=None,
+        help="Nama perangkat kustom saat melakukan pairing cloud.",
+    )
+    parser.add_argument(
+        "--disconnect-cloud",
+        action="store_true",
+        help="Putuskan hubungan perangkat dari cloud dan hapus kredensial tersimpan.",
+    )
+    parser.add_argument(
+        "--diagnose-now",
+        action="store_true",
+        help="Jalankan Forward Chaining lokal 1x, simpan ke SQLite lokal, dan sinkronkan ke cloud.",
+    )
+    parser.add_argument(
+        "--symptoms",
+        type=str,
+        default="",
+        help="Daftar kode gejala tambahan dipisahkan koma (contoh: G01,G08) untuk --diagnose-now.",
+    )
+    parser.add_argument(
+        "--sync-now",
+        action="store_true",
+        help="Kirim seluruh diagnosis lokal yang tertunda ke backend cloud lalu keluar.",
+    )
+    parser.add_argument(
+        "--sync-status",
+        action="store_true",
+        help="Tampilkan status pairing cloud & antrean diagnosis SQLite lokal sebagai JSON.",
+    )
+    parser.add_argument(
+        "--install-autostart",
+        action="store_true",
+        help="Aktifkan startup otomatis di Windows (HKCU Run).",
+    )
+    parser.add_argument(
+        "--uninstall-autostart",
+        action="store_true",
+        help="Nonaktifkan startup otomatis di Windows (HKCU Run).",
+    )
+    parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Tampilkan ikon System Tray di Windows saat berjalan di latar belakang.",
     )
     return parser.parse_args(argv)
 
@@ -210,11 +278,19 @@ def _run_stdlib_server(
     port: int,
     collector: HardwareCollector,
     session_manager: PairingSessionManager,
+    local_store: LocalDiagnosisStore,
+    sync_client: CloudSyncClient,
     no_pause: bool,
     logger: logging.Logger,
 ) -> int:
     try:
-        server = AgentHttpServer((host, port), collector, session_manager)
+        server = AgentHttpServer(
+            (host, port),
+            collector,
+            session_manager,
+            local_store=local_store,
+            sync_client=sync_client,
+        )
     except OSError as exc:
         logger.exception("Gagal bind AgentHttpServer di %s:%s", host, port)
         print(
@@ -270,10 +346,94 @@ def main(argv: list[str] | None = None) -> int:
         set_extra_allowed_origins(args.allowed_origin)
 
     collector = HardwareCollector(min_interval_seconds=1.5)
+    local_store = LocalDiagnosisStore()
+    sync_client = CloudSyncClient(store=local_store)
+
+    if args.install_autostart:
+        ok, msg = set_windows_autostart(True)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+
+    if args.uninstall_autostart:
+        ok, msg = set_windows_autostart(False)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
 
     if args.self_check:
         snapshot = collector.collect(force_refresh=True)
         print(json.dumps(snapshot.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.pair_cloud:
+        try:
+            snapshot = collector.collect(force_refresh=True)
+            device_info = extract_safe_device_info(snapshot.to_dict())
+            paired = sync_client.pair_device(
+                pairing_code=args.pair_cloud,
+                device_info=device_info,
+                cloud_api_url=args.cloud_url,
+                device_name=args.device_name,
+            )
+            print(json.dumps(paired, indent=2, ensure_ascii=False))
+            return 0
+        except Exception as exc:
+            print(f"[FixIt Agent] Pairing cloud gagal: {exc}", file=sys.stderr)
+            _pause_if_frozen_error(args.no_pause)
+            return 1
+
+    if args.disconnect_cloud:
+        res = sync_client.disconnect_cloud()
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.sync_status:
+        creds = sync_client.get_paired_credentials()
+        print(
+            json.dumps(
+                {
+                    "agent_version": AGENT_VERSION,
+                    "knowledge_base_version": KNOWLEDGE_BASE_VERSION,
+                    "cloud_paired": creds is not None,
+                    "device_id": creds.get("device_id") if creds else None,
+                    "device_name": creds.get("device_name") if creds else None,
+                    "cloud_api_url": creds.get("cloud_api_url") if creds else None,
+                    "summary": local_store.get_sync_summary(),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.diagnose_now:
+        snapshot = collector.collect(force_refresh=True)
+        creds = sync_client.get_paired_credentials()
+        symptom_list = [s.strip() for s in args.symptoms.split(",") if s.strip()] if args.symptoms else None
+        diagnosis = run_local_diagnosis(
+            telemetry=snapshot.to_dict(),
+            user_symptom_ids=symptom_list,
+            device_id=creds.get("device_id") if creds else None,
+            consent_granted=True,
+        )
+        local_store.save_diagnosis(diagnosis)
+        sync_report = sync_client.flush_pending(limit=10, force_retry_failed=True)
+        stored = local_store.get_diagnosis(diagnosis["diagnosis_id"])
+        print(
+            json.dumps(
+                {
+                    "diagnosis": diagnosis,
+                    "local_sync_status": stored["sync_status"] if stored else "pending",
+                    "sync_report": sync_report,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.sync_now:
+        report = sync_client.flush_pending(limit=25, force_retry_failed=True)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
 
     host = DEFAULT_HOST  # Selalu ikat hanya ke 127.0.0.1 (tidak pernah 0.0.0.0)
@@ -303,6 +463,34 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     session_manager = PairingSessionManager(initial_pairing_code=args.pairing_code)
+    sync_worker = BackgroundSyncWorker(sync_client=sync_client, poll_interval_seconds=10.0)
+    sync_worker.start()
+
+    tray_controller: WindowsTrayController | None = None
+    if args.tray:
+        creds = sync_client.get_paired_credentials()
+        dashboard_url = (creds.get("cloud_api_url") if creds else None) or args.cloud_url
+
+        def _tray_diagnose() -> None:
+            snap = collector.collect(force_refresh=True)
+            c = sync_client.get_paired_credentials()
+            diag = run_local_diagnosis(
+                telemetry=snap.to_dict(),
+                device_id=c.get("device_id") if c else None,
+                consent_granted=True,
+            )
+            local_store.save_diagnosis(diag)
+            sync_worker.trigger_now()
+
+        tray_controller = WindowsTrayController(
+            tooltip=f"{AGENT_NAME} v{AGENT_VERSION}",
+            dashboard_url=f"{dashboard_url.rstrip('/')}/#agent",
+            on_diagnose_now=_tray_diagnose,
+            on_sync_now=sync_worker.trigger_now,
+            on_quit=lambda: os.kill(os.getpid(), signal.SIGTERM),
+        )
+        tray_controller.start()
+
     print(f"Memulai {AGENT_NAME} v{AGENT_VERSION} pada http://{host}:{port}...", flush=True)
     logger.info("Memulai %s v%s pada %s:%s", AGENT_NAME, AGENT_VERSION, host, port)
 
@@ -318,42 +506,63 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("FastAPI/Uvicorn tidak aktif (%s); memakai Python HTTP/SSE.", exc)
         use_fastapi = False
 
-    if use_fastapi:
-        stop_event = threading.Event()
-        verified_event = threading.Event()
-        try:
-            import uvicorn  # type: ignore[import-not-found]
-            from agent.fastapi_app import create_agent_fastapi_app
+    exit_code = 0
+    try:
+        if use_fastapi:
+            stop_event = threading.Event()
+            verified_event = threading.Event()
+            try:
+                import uvicorn  # type: ignore[import-not-found]
+                from agent.fastapi_app import create_agent_fastapi_app
 
-            app = create_agent_fastapi_app(collector, session_manager)
-            _spawn_health_and_rotation_threads(
-                host,
-                port,
-                session_manager,
-                "FastAPI/Uvicorn",
-                stop_event,
-                verified_event,
-                logger,
-            )
-            uvicorn.run(app, host=host, port=port, log_level="warning")
-            stop_event.set()
-            if verified_event.is_set():
-                logger.info("Server FastAPI/Uvicorn berhenti dengan bersih.")
-                return 0
-            logger.warning("Uvicorn keluar sebelum /health terverifikasi; beralih ke fallback stdlib.")
-        except (Exception, SystemExit) as exc:
-            stop_event.set()
-            if verified_event.is_set():
-                logger.info("Server FastAPI/Uvicorn dihentikan: %s", exc)
-                return 0
-            logger.exception("FastAPI/Uvicorn gagal saat startup; beralih ke Python HTTP/SSE: %s", exc)
-            print(
-                "[FixIt Agent] FastAPI/Uvicorn gagal saat startup; beralih otomatis ke server Python HTTP/SSE...",
-                file=sys.stderr,
-                flush=True,
-            )
+                app = create_agent_fastapi_app(
+                    collector,
+                    session_manager,
+                    local_store=local_store,
+                    sync_client=sync_client,
+                )
+                _spawn_health_and_rotation_threads(
+                    host,
+                    port,
+                    session_manager,
+                    "FastAPI/Uvicorn",
+                    stop_event,
+                    verified_event,
+                    logger,
+                )
+                uvicorn.run(app, host=host, port=port, log_level="warning")
+                stop_event.set()
+                if verified_event.is_set():
+                    logger.info("Server FastAPI/Uvicorn berhenti dengan bersih.")
+                    return 0
+                logger.warning("Uvicorn keluar sebelum /health terverifikasi; beralih ke fallback stdlib.")
+            except (Exception, SystemExit) as exc:
+                stop_event.set()
+                if verified_event.is_set():
+                    logger.info("Server FastAPI/Uvicorn dihentikan: %s", exc)
+                    return 0
+                logger.exception("FastAPI/Uvicorn gagal saat startup; beralih ke Python HTTP/SSE: %s", exc)
+                print(
+                    "[FixIt Agent] FastAPI/Uvicorn gagal saat startup; beralih otomatis ke server Python HTTP/SSE...",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-    return _run_stdlib_server(host, port, collector, session_manager, args.no_pause, logger)
+        exit_code = _run_stdlib_server(
+            host,
+            port,
+            collector,
+            session_manager,
+            local_store,
+            sync_client,
+            args.no_pause,
+            logger,
+        )
+    finally:
+        sync_worker.stop()
+        if tray_controller:
+            tray_controller.stop()
+    return exit_code
 
 
 if __name__ == "__main__":

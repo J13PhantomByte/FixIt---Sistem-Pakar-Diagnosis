@@ -15,6 +15,8 @@ from agent.collectors.collector import (
     detect_os_family,
     run_validated_diagnostic_operation,
 )
+from agent.diagnosis_engine import run_local_diagnosis
+from agent.local_store import LocalDiagnosisStore
 from agent.security import (
     DEFAULT_SESSION_TTL_SECONDS,
     LocalRateLimiter,
@@ -22,7 +24,9 @@ from agent.security import (
     is_local_host_header,
     is_origin_allowed,
 )
+from agent.sync_client import CloudSyncClient
 from agent.version import AGENT_NAME, AGENT_VERSION
+from backend.app.knowledge_base.data import KNOWLEDGE_BASE_VERSION
 
 
 class PairRequest(BaseModel):
@@ -31,10 +35,22 @@ class PairRequest(BaseModel):
     consent_granted: bool
 
 
+class LocalDiagnoseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    consent_granted: bool = True
+    category_id: str | None = None
+    symptom_ids: list[str] = Field(default_factory=list, max_length=20)
+    sync_immediately: bool = True
+
+
 def create_agent_fastapi_app(
     collector: HardwareCollector,
     session_manager: PairingSessionManager,
+    local_store: LocalDiagnosisStore | None = None,
+    sync_client: CloudSyncClient | None = None,
 ) -> FastAPI:
+    active_store = local_store or LocalDiagnosisStore()
+    active_sync = sync_client or CloudSyncClient(store=active_store)
     app = FastAPI(
         title=AGENT_NAME,
         version=AGENT_VERSION,
@@ -130,12 +146,16 @@ def create_agent_fastapi_app(
 
     @app.get("/api/v1/health")
     def health() -> dict[str, object]:
+        sync_summary = active_store.get_sync_summary()
         return {
             "status": "ready",
             "agent_name": AGENT_NAME,
             "agent_version": AGENT_VERSION,
+            "knowledge_base_version": KNOWLEDGE_BASE_VERSION,
             "os_family": detect_os_family(),
             "paired": session_manager.is_paired(),
+            "cloud_paired": active_sync.is_cloud_paired(),
+            "pending_sync_count": sync_summary["unsynced_total"],
             "requires_pairing": True,
             "pairing_expires_in_seconds": session_manager.get_pairing_expires_in(),
             "read_only": True,
@@ -200,6 +220,36 @@ def create_agent_fastapi_app(
             raise HTTPException(status_code=op_status, detail=op_payload.get("detail"))
         return op_payload
 
+    @app.get("/api/v1/sync-status")
+    def sync_status(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        _require_token(authorization, token)
+        creds = active_sync.get_paired_credentials()
+        return {
+            "cloud_paired": creds is not None,
+            "device_id": creds.get("device_id") if creds else None,
+            "device_name": creds.get("device_name") if creds else None,
+            "cloud_api_url": creds.get("cloud_api_url") if creds else None,
+            "agent_version": AGENT_VERSION,
+            "knowledge_base_version": KNOWLEDGE_BASE_VERSION,
+            "summary": active_store.get_sync_summary(),
+            "recent_records": [
+                {
+                    "diagnosis_id": item["diagnosis_id"],
+                    "sync_status": item["sync_status"],
+                    "retry_count": item["retry_count"],
+                    "last_error": item["last_error"],
+                    "created_at": item["created_at"],
+                    "synced_at": item["synced_at"],
+                    "top_conclusion": item["payload"].get("top_conclusion"),
+                    "highest_match_pct": item["payload"].get("highest_match_pct", 0.0),
+                }
+                for item in active_store.list_diagnoses(limit=20)
+            ],
+        }
+
     @app.post("/api/v1/scan")
     def scan(
         authorization: str | None = Header(default=None),
@@ -208,6 +258,48 @@ def create_agent_fastapi_app(
         _require_token(authorization, token)
         snapshot = collector.collect(force_refresh=True).to_dict()
         return {"consent_granted": True, "snapshot": snapshot}
+
+    @app.post("/api/v1/diagnose")
+    def diagnose_locally(
+        payload: LocalDiagnoseRequest,
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        _require_token(authorization, token)
+        if not payload.consent_granted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Persetujuan pengguna wajib diberikan sebelum diagnosis lokal.",
+            )
+        snapshot = collector.collect(force_refresh=True).to_dict()
+        creds = active_sync.get_paired_credentials()
+        diagnosis = run_local_diagnosis(
+            telemetry=snapshot,
+            user_symptom_ids=payload.symptom_ids,
+            category_id=payload.category_id,
+            device_id=creds.get("device_id") if creds else None,
+            consent_granted=True,
+        )
+        stored = active_store.save_diagnosis(diagnosis)
+        sync_report = None
+        if payload.sync_immediately and creds:
+            sync_report = active_sync.flush_pending(limit=5)
+            refreshed = active_store.get_diagnosis(diagnosis["diagnosis_id"])
+            if refreshed:
+                stored = refreshed
+        return {
+            "diagnosis": diagnosis,
+            "sync_status": stored["sync_status"],
+            "sync_report": sync_report,
+        }
+
+    @app.post("/api/v1/cloud/sync")
+    def trigger_cloud_sync(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        _require_token(authorization, token)
+        return active_sync.flush_pending(limit=20, force_retry_failed=True)
 
     @app.post("/api/v1/disconnect")
     def disconnect(

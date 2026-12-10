@@ -14,6 +14,8 @@ from agent.collectors.collector import (
     detect_os_family,
     run_validated_diagnostic_operation,
 )
+from agent.diagnosis_engine import run_local_diagnosis
+from agent.local_store import LocalDiagnosisStore
 from agent.security import (
     DEFAULT_SESSION_TTL_SECONDS,
     LocalRateLimiter,
@@ -21,9 +23,11 @@ from agent.security import (
     is_local_host_header,
     is_origin_allowed,
 )
+from agent.sync_client import CloudSyncClient
 from agent.version import AGENT_NAME, AGENT_VERSION
+from backend.app.knowledge_base.data import KNOWLEDGE_BASE_VERSION
 
-MAX_PAIR_BODY_BYTES = 4096
+MAX_PAIR_BODY_BYTES = 16384
 
 
 class AgentHttpServer(ThreadingHTTPServer):
@@ -35,9 +39,13 @@ class AgentHttpServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         collector: HardwareCollector,
         session_manager: PairingSessionManager,
+        local_store: LocalDiagnosisStore | None = None,
+        sync_client: CloudSyncClient | None = None,
     ) -> None:
         self.collector = collector
         self.session_manager = session_manager
+        self.local_store = local_store or LocalDiagnosisStore()
+        self.sync_client = sync_client or CloudSyncClient(store=self.local_store)
         self.rate_limiter = LocalRateLimiter(max_requests=180, window_seconds=60.0)
         super().__init__(server_address, AgentRequestHandler)
 
@@ -174,14 +182,18 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/health":
+            sync_summary = self.server.local_store.get_sync_summary()
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "status": "ready",
                     "agent_name": AGENT_NAME,
                     "agent_version": AGENT_VERSION,
+                    "knowledge_base_version": KNOWLEDGE_BASE_VERSION,
                     "os_family": detect_os_family(),
                     "paired": self.server.session_manager.is_paired(),
+                    "cloud_paired": self.server.sync_client.is_cloud_paired(),
+                    "pending_sync_count": sync_summary["unsynced_total"],
                     "requires_pairing": True,
                     "pairing_expires_in_seconds": self.server.session_manager.get_pairing_expires_in(),
                     "read_only": True,
@@ -219,6 +231,35 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     time.sleep(2.5)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+            return
+
+        if path == "/api/v1/sync-status":
+            creds = self.server.sync_client.get_paired_credentials()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "cloud_paired": creds is not None,
+                    "device_id": creds.get("device_id") if creds else None,
+                    "device_name": creds.get("device_name") if creds else None,
+                    "cloud_api_url": creds.get("cloud_api_url") if creds else None,
+                    "agent_version": AGENT_VERSION,
+                    "knowledge_base_version": KNOWLEDGE_BASE_VERSION,
+                    "summary": self.server.local_store.get_sync_summary(),
+                    "recent_records": [
+                        {
+                            "diagnosis_id": item["diagnosis_id"],
+                            "sync_status": item["sync_status"],
+                            "retry_count": item["retry_count"],
+                            "last_error": item["last_error"],
+                            "created_at": item["created_at"],
+                            "synced_at": item["synced_at"],
+                            "top_conclusion": item["payload"].get("top_conclusion"),
+                            "highest_match_pct": item["payload"].get("highest_match_pct", 0.0),
+                        }
+                        for item in self.server.local_store.list_diagnoses(limit=20)
+                    ],
+                },
+            )
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"detail": "Endpoint Agent tidak ditemukan."})
@@ -301,6 +342,62 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     "snapshot": snapshot.to_dict(),
                 },
             )
+            return
+
+        if path == "/api/v1/diagnose":
+            ok, body_or_err = self._read_json_body()
+            if not ok:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"detail": body_or_err})
+                return
+            assert isinstance(body_or_err, dict)
+            consent = body_or_err.get("consent_granted", True) is True
+            if not consent:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"detail": "Persetujuan pengguna wajib diberikan sebelum diagnosis lokal."},
+                )
+                return
+            raw_symptoms = body_or_err.get("symptom_ids")
+            symptom_ids = (
+                [str(item) for item in raw_symptoms]
+                if isinstance(raw_symptoms, list)
+                else None
+            )
+            category_id = (
+                str(body_or_err["category_id"])
+                if isinstance(body_or_err.get("category_id"), str)
+                else None
+            )
+            snapshot = self.server.collector.collect(force_refresh=True)
+            creds = self.server.sync_client.get_paired_credentials()
+            diagnosis = run_local_diagnosis(
+                telemetry=snapshot.to_dict(),
+                user_symptom_ids=symptom_ids,
+                category_id=category_id,
+                device_id=creds.get("device_id") if creds else None,
+                consent_granted=True,
+            )
+            stored = self.server.local_store.save_diagnosis(diagnosis)
+            sync_report = None
+            if body_or_err.get("sync_immediately", True) is True and creds:
+                sync_report = self.server.sync_client.flush_pending(limit=5)
+                refreshed = self.server.local_store.get_diagnosis(diagnosis["diagnosis_id"])
+                if refreshed:
+                    stored = refreshed
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "diagnosis": diagnosis,
+                    "sync_status": stored["sync_status"],
+                    "sync_report": sync_report,
+                },
+            )
+            return
+
+        if path == "/api/v1/cloud/sync":
+            self._drain_small_body()
+            report = self.server.sync_client.flush_pending(limit=20, force_retry_failed=True)
+            self._send_json(HTTPStatus.OK, report)
             return
 
         if path == "/api/v1/disconnect":

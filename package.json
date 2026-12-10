@@ -14,7 +14,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit && oxlint src server.ts vite.config.ts && eslint eslint.config.mjs",
-    "test": "node --import tsx --test src/services/agentClient.test.ts",
+    "test": "node --import tsx --test src/services/agentClient.test.ts src/services/cloudApi.test.ts",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\" server.ts vite.config.ts eslint.config.mjs",
     "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" server.ts vite.config.ts eslint.config.mjs"
   },
