@@ -4,7 +4,7 @@ const REPO_URL = 'https://github.com/J13PhantomByte/FixIt---Sistem-Pakar-Diagnos
 const RELEASES_API_URL =
   'https://api.github.com/repos/J13PhantomByte/FixIt---Sistem-Pakar-Diagnosis/releases/latest';
 const RELEASES_PAGE_URL = `${REPO_URL}/releases`;
-const FALLBACK_VERSION = '1.1.0';
+const FALLBACK_VERSION = '2.0.0';
 
 function isSafeGithubAssetUrl(rawUrl: unknown): rawUrl is string {
   if (typeof rawUrl !== 'string') return false;

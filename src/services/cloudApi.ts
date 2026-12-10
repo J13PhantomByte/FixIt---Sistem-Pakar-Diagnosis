@@ -8,6 +8,7 @@ import type {
   CloudPairingCodeResponse,
   CloudSyncStatusResponse,
   CloudUser,
+  DiagnosisJob,
   DiagnosisResponse,
   EvidenceItem,
   HardwareSnapshot,
@@ -108,6 +109,21 @@ async function callEdgeFunction<T>(
   return data as T;
 }
 
+export function isDeviceOnline(
+  device: Pick<CloudDevice, 'status' | 'is_online' | 'last_seen_at' | 'heartbeat_timeout_seconds'>,
+  nowMs: number = Date.now(),
+): boolean {
+  if (device.status !== 'active' || !device.is_online) {
+    return false;
+  }
+  const seenMs = Date.parse(device.last_seen_at);
+  if (!Number.isFinite(seenMs)) {
+    return false;
+  }
+  const timeoutMs = Math.max(30, device.heartbeat_timeout_seconds || 60) * 1000 + 5000;
+  return nowMs - seenMs <= timeoutMs;
+}
+
 export async function registerCloudUser(params: {
   email: string;
   password: string;
@@ -162,11 +178,10 @@ export function createCloudPairingCode(
   deviceLabel?: string,
   clientOverride?: SupabaseClient | null,
 ): Promise<CloudPairingCodeResponse> {
-  return callEdgeFunction<CloudPairingCodeResponse>('device-pair', {
+  return callEdgeFunction<CloudPairingCodeResponse>('create-device-pairing', {
     method: 'POST',
     token: accessToken,
     body: {
-      action: 'create_code',
       device_label: deviceLabel?.trim() || null,
     },
     client: clientOverride,
@@ -177,13 +192,106 @@ export function disconnectCloudDevice(
   accessToken: string,
   deviceId: string,
   clientOverride?: SupabaseClient | null,
-): Promise<{disconnected: boolean; device_id: string}> {
-  return callEdgeFunction<{disconnected: boolean; device_id: string}>('device-disconnect', {
+): Promise<{disconnected: boolean; revoked: boolean; device_id: string}> {
+  return callEdgeFunction<{disconnected: boolean; revoked: boolean; device_id: string}>(
+    'agent-disconnect',
+    {
+      method: 'POST',
+      token: accessToken,
+      body: {device_id: deviceId, revoke: true},
+      client: clientOverride,
+    },
+  );
+}
+
+export async function createCloudDiagnosisJob(
+  params: {
+    deviceId: string;
+    categoryId?: string | null;
+    symptomIds?: string[];
+  },
+  clientOverride?: SupabaseClient | null,
+): Promise<DiagnosisJob> {
+  const client = requireClient(clientOverride);
+  const {data: sessionData} = await client.auth.getSession();
+  const userId = sessionData.session?.user?.id;
+  if (!userId) {
+    throw new ApiError('Masuk akun Supabase terlebih dahulu untuk mengirim job diagnosis.', 401);
+  }
+
+  const cleanSymptoms = Array.from(
+    new Set(
+      (params.symptomIds ?? [])
+        .map((id) => id.trim().toUpperCase())
+        .filter((id) => /^[GT]\d{2}$/.test(id)),
+    ),
+  ).slice(0, 15);
+
+  const {data, error} = await client
+    .from('diagnosis_jobs')
+    .insert({
+      user_id: userId,
+      device_id: params.deviceId,
+      category_id: params.categoryId?.trim() || null,
+      requested_symptoms: cleanSymptoms,
+      status: 'pending',
+    })
+    .select(
+      'id, user_id, device_id, category_id, requested_symptoms, status, requested_at, claimed_at, started_at, completed_at, expires_at, result_id, error_code, error_message, created_at, updated_at',
+    )
+    .single();
+
+  if (error || !data) {
+    throw new ApiError(
+      'Gagal membuat permintaan diagnosis cloud. Pastikan perangkat masih aktif dan tidak dicabut.',
+      400,
+    );
+  }
+
+  return data as unknown as DiagnosisJob;
+}
+
+export function cancelCloudDiagnosisJob(
+  accessToken: string,
+  jobId: string,
+  clientOverride?: SupabaseClient | null,
+): Promise<{cancelled: boolean; job: Pick<DiagnosisJob, 'id' | 'status' | 'completed_at'>}> {
+  return callEdgeFunction<{
+    cancelled: boolean;
+    job: Pick<DiagnosisJob, 'id' | 'status' | 'completed_at'>;
+  }>('cancel-diagnosis-job', {
     method: 'POST',
     token: accessToken,
-    body: {device_id: deviceId},
+    body: {job_id: jobId},
     client: clientOverride,
   });
+}
+
+export async function fetchCloudDiagnosisJobs(
+  options: {deviceId?: string; limit?: number} = {},
+  clientOverride?: SupabaseClient | null,
+): Promise<DiagnosisJob[]> {
+  const client = requireClient(clientOverride);
+  const limit = Math.max(1, Math.min(options.limit ?? 20, 50));
+
+  let query = client
+    .from('diagnosis_jobs')
+    .select(
+      'id, user_id, device_id, category_id, requested_symptoms, status, requested_at, claimed_at, started_at, completed_at, expires_at, result_id, error_code, error_message, created_at, updated_at',
+    )
+    .order('requested_at', {ascending: false})
+    .limit(limit);
+
+  if (options.deviceId) {
+    query = query.eq('device_id', options.deviceId);
+  }
+
+  const {data, error} = await query;
+  if (error) {
+    throw new ApiError('Gagal memuat daftar job diagnosis dari Supabase.', 400);
+  }
+
+  return (data ?? []) as unknown as DiagnosisJob[];
 }
 
 interface RawDeviceRow {
@@ -195,8 +303,12 @@ interface RawDeviceRow {
   os_version: string;
   architecture: string;
   hostname: string;
+  processor_name?: string | null;
   agent_version: string;
   device_status: string;
+  is_online?: boolean;
+  heartbeat_timeout_seconds?: number;
+  paired_at?: string;
   last_seen_at: string;
   last_sync_at: string | null;
   revoked_at: string | null;
@@ -204,7 +316,9 @@ interface RawDeviceRow {
 }
 
 function mapDeviceRow(row: RawDeviceRow, diagCountMap?: Map<string, number>): CloudDevice {
-  return {
+  const isOnlineFlag = Boolean(row.is_online);
+  const timeoutSec = Number(row.heartbeat_timeout_seconds ?? 60) || 60;
+  const mapped: CloudDevice = {
     id: row.id,
     user_id: row.user_id,
     device_name: row.device_name,
@@ -213,14 +327,20 @@ function mapDeviceRow(row: RawDeviceRow, diagCountMap?: Map<string, number>): Cl
     os_version: row.os_version,
     architecture: row.architecture,
     hostname: row.hostname,
+    processor_name: row.processor_name ?? null,
     agent_version: row.agent_version,
     status: row.device_status,
-    paired_at: row.created_at,
+    is_online: isOnlineFlag,
+    effective_online: false,
+    heartbeat_timeout_seconds: timeoutSec,
+    paired_at: row.paired_at ?? row.created_at,
     last_seen_at: row.last_seen_at,
     last_sync_at: row.last_sync_at,
     revoked_at: row.revoked_at,
     diagnoses_count: diagCountMap?.get(row.id) ?? 0,
   };
+  mapped.effective_online = isDeviceOnline(mapped);
+  return mapped;
 }
 
 export async function fetchCloudDevices(
@@ -232,7 +352,7 @@ export async function fetchCloudDevices(
     client
       .from('devices')
       .select(
-        'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, agent_version, device_status, last_seen_at, last_sync_at, revoked_at, created_at',
+        'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, is_online, heartbeat_timeout_seconds, paired_at, last_seen_at, last_sync_at, revoked_at, created_at',
       )
       .order('created_at', {ascending: false}),
     client.from('diagnoses').select('device_id').not('device_id', 'is', null),
@@ -263,7 +383,8 @@ export async function fetchCloudSyncStatus(
     client.from('diagnoses').select('id', {count: 'exact', head: true}),
   ]);
 
-  const activeDevices = devices.filter((dev) => dev.status === 'active').length;
+  const activeDevices = devices.filter((dev) => dev.status !== 'revoked').length;
+  const onlineDevices = devices.filter((dev) => dev.effective_online).length;
   const lastSyncedAt =
     devices
       .map((dev) => dev.last_sync_at)
@@ -275,6 +396,7 @@ export async function fetchCloudSyncStatus(
     scope: 'user',
     total_devices: devices.length,
     active_devices: activeDevices,
+    online_devices: onlineDevices,
     total_synced_diagnoses: countRes.count ?? 0,
     last_synced_at: lastSyncedAt,
     devices,
@@ -543,8 +665,6 @@ export async function fetchCloudDiagnosisDetail(
 export async function saveWebDiagnosisToSupabase(
   params: {
     result: DiagnosisResponse;
-    sourceType?: 'manual' | 'telemetry';
-    telemetrySnapshot?: HardwareSnapshot | null;
     knowledgeBaseVersion?: string;
   },
   clientOverride?: SupabaseClient | null,
@@ -556,12 +676,7 @@ export async function saveWebDiagnosisToSupabase(
   const userId = sessionData.session?.user?.id;
   if (!userId) return null;
 
-  const {
-    result,
-    sourceType = 'manual',
-    telemetrySnapshot = null,
-    knowledgeBaseVersion = '2026.12.1',
-  } = params;
+  const {result, knowledgeBaseVersion = '2026.12.1'} = params;
 
   const diagnosisId =
     result.diagnosis_id && /^[0-9a-fA-F-]{36}$/.test(result.diagnosis_id)
@@ -574,9 +689,10 @@ export async function saveWebDiagnosisToSupabase(
     id: diagnosisId,
     user_id: userId,
     device_id: null,
+    job_id: null,
     idempotency_key: diagnosisId,
     category_id: result.category_id,
-    source_type: sourceType,
+    source_type: 'manual',
     diagnosis_status: result.status,
     diagnosis_summary: result.summary_message,
     confidence_score: topRule ? topRule.match_percentage : 0,
@@ -586,7 +702,7 @@ export async function saveWebDiagnosisToSupabase(
     collected_facts: result.collected_facts ?? result.selected_symptoms.map((s) => s.id),
     evidence: result.evidence ?? [],
     unsupported_sensors: result.unsupported_sensors ?? [],
-    telemetry_snapshot: telemetrySnapshot,
+    telemetry_snapshot: null,
     inference_trace: result.inference_trace,
     diagnosed_at: nowIso,
     synced_at: nowIso,

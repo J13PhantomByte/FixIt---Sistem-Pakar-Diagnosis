@@ -1,6 +1,7 @@
 import type {SupabaseClient} from '@supabase/supabase-js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {getEdgeFunctionsBaseUrl, getSupabaseConfig} from '../lib/supabase.ts';
 import {ApiError} from './api.ts';
 import {
   requestPasswordResetEmail,
@@ -9,13 +10,17 @@ import {
   updateUserDisplayName,
 } from './authService.ts';
 import {
+  cancelCloudDiagnosisJob,
+  createCloudDiagnosisJob,
   createCloudPairingCode,
   deleteCloudDiagnosis,
   disconnectCloudDevice,
   fetchCloudDevices,
   fetchCloudDiagnoses,
   fetchCloudDiagnosisDetail,
+  fetchCloudDiagnosisJobs,
   fetchCloudSyncStatus,
+  isDeviceOnline,
   saveWebDiagnosisToSupabase,
 } from './cloudApi.ts';
 import {subscribeCloudUpdates} from './realtimeClient.ts';
@@ -27,10 +32,14 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boolean}) {
+function createMockSupabaseClient(options?: {
+  requireConfirmationOnSignUp?: boolean;
+  unauthenticated?: boolean;
+}) {
   const insertedCalls: Array<{table: string; payload: unknown}> = [];
   const deletedCalls: Array<{table: string; id: string}> = [];
 
+  const freshSeen = new Date().toISOString();
   const sampleDevice = {
     id: 'dev-1',
     user_id: 'usr-1',
@@ -40,12 +49,35 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
     os_version: '10.0.22631',
     architecture: 'AMD64',
     hostname: 'FIXIT-PC',
-    agent_version: '1.1.0',
+    processor_name: 'Intel Core i7-12700H',
+    agent_version: '2.0.0',
     device_status: 'active',
-    last_seen_at: '2026-12-10T08:02:00Z',
-    last_sync_at: '2026-12-10T08:02:00Z',
+    is_online: true,
+    heartbeat_timeout_seconds: 60,
+    paired_at: '2026-12-10T08:01:00Z',
+    last_seen_at: freshSeen,
+    last_sync_at: freshSeen,
     revoked_at: null,
     created_at: '2026-12-10T08:01:00Z',
+  };
+
+  const sampleJob = {
+    id: 'job-1',
+    user_id: 'usr-1',
+    device_id: 'dev-1',
+    category_id: 'performa',
+    requested_symptoms: ['G01', 'G02'],
+    status: 'pending',
+    requested_at: freshSeen,
+    claimed_at: null,
+    started_at: null,
+    completed_at: null,
+    expires_at: '2026-12-10T09:10:00Z',
+    result_id: null,
+    error_code: null,
+    error_message: null,
+    created_at: freshSeen,
+    updated_at: freshSeen,
   };
 
   const sampleDiagnosis = {
@@ -57,7 +89,7 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
     diagnosis_summary: 'Ditemukan 1 aturan penuh.',
     confidence_score: 100,
     top_conclusion: 'Kinerja Melambat Akibat Memori Penuh',
-    agent_version: '1.1.0',
+    agent_version: '2.0.0',
     knowledge_base_version: '2026.12.1',
     collected_facts: ['G02'],
     evidence: [],
@@ -105,7 +137,7 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
   };
 
   const makeBuilder = (table: string) => {
-    const state: {eqId?: string; isCount?: boolean} = {};
+    const state: {eqId?: string; isCount?: boolean; singleAfterInsert?: boolean} = {};
     const builder: Record<string, unknown> = {
       select(_cols?: string, opts?: {count?: string; head?: boolean}) {
         if (opts?.count === 'exact' && opts?.head) {
@@ -126,6 +158,12 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
         if (col === 'id') state.eqId = val;
         return builder;
       },
+      single() {
+        if (table === 'diagnosis_jobs') {
+          return Promise.resolve({data: sampleJob, error: null});
+        }
+        return Promise.resolve({data: null, error: null});
+      },
       maybeSingle() {
         if (table === 'profiles') {
           return Promise.resolve({data: {display_name: 'Teknisi FixIt'}, error: null});
@@ -137,6 +175,10 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
       },
       insert(payload: unknown) {
         insertedCalls.push({table, payload});
+        if (table === 'diagnosis_jobs') {
+          state.singleAfterInsert = true;
+          return builder;
+        }
         return Promise.resolve({error: null});
       },
       update() {
@@ -157,6 +199,9 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
       then(resolve: (val: unknown) => unknown) {
         if (table === 'devices') {
           return Promise.resolve({data: [sampleDevice], error: null}).then(resolve);
+        }
+        if (table === 'diagnosis_jobs') {
+          return Promise.resolve({data: [sampleJob], error: null}).then(resolve);
         }
         if (table === 'diagnoses') {
           if (state.isCount) {
@@ -201,6 +246,9 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
         };
       },
       async getSession() {
+        if (options?.unauthenticated) {
+          return {data: {session: null}, error: null};
+        }
         return {
           data: {session: {access_token: 'sb_jwt_123', user: mockUser}},
           error: null,
@@ -223,6 +271,82 @@ function createMockSupabaseClient(options?: {requireConfirmationOnSignUp?: boole
 
   return {client, insertedCalls, deletedCalls};
 }
+
+test('supabase config enforces HTTPS URLs only and rejects http or invalid URLs', () => {
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevKey = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+
+  try {
+    process.env.VITE_SUPABASE_URL = 'http://insecure.supabase.co';
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_demo';
+    assert.equal(getSupabaseConfig().url, '');
+    assert.equal(getEdgeFunctionsBaseUrl('http://insecure.supabase.co'), '');
+
+    process.env.VITE_SUPABASE_URL = 'https://demo.supabase.co/';
+    assert.equal(getSupabaseConfig().url, 'https://demo.supabase.co');
+    assert.equal(
+      getEdgeFunctionsBaseUrl('https://demo.supabase.co/'),
+      'https://demo.supabase.co/functions/v1',
+    );
+  } finally {
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+    else process.env.VITE_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
+
+test('isDeviceOnline evaluates status, is_online flag, and heartbeat timeout window accurately', () => {
+  const now = Date.parse('2026-12-10T10:00:00Z');
+  assert.equal(
+    isDeviceOnline(
+      {
+        status: 'active',
+        is_online: true,
+        last_seen_at: '2026-12-10T09:59:20Z',
+        heartbeat_timeout_seconds: 60,
+      },
+      now,
+    ),
+    true,
+  );
+  assert.equal(
+    isDeviceOnline(
+      {
+        status: 'active',
+        is_online: true,
+        last_seen_at: '2026-12-10T09:58:00Z',
+        heartbeat_timeout_seconds: 60,
+      },
+      now,
+    ),
+    false,
+  );
+  assert.equal(
+    isDeviceOnline(
+      {
+        status: 'offline',
+        is_online: false,
+        last_seen_at: '2026-12-10T09:59:55Z',
+        heartbeat_timeout_seconds: 60,
+      },
+      now,
+    ),
+    false,
+  );
+  assert.equal(
+    isDeviceOnline(
+      {
+        status: 'revoked',
+        is_online: true,
+        last_seen_at: '2026-12-10T09:59:55Z',
+        heartbeat_timeout_seconds: 60,
+      },
+      now,
+    ),
+    false,
+  );
+});
 
 test('authService handles Supabase signup confirmation, login, password reset & display name update', async () => {
   const prevUrl = process.env.VITE_SUPABASE_URL;
@@ -260,21 +384,25 @@ test('authService handles Supabase signup confirmation, login, password reset & 
   }
 });
 
-test('cloudApi uses Supabase RLS queries & Edge Functions for pairing, diagnoses & disconnect', async () => {
+test('cloudApi uses Supabase RLS & new Edge Functions for pairing, jobs, diagnoses & disconnect', async () => {
   const prevUrl = process.env.VITE_SUPABASE_URL;
   const prevKey = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
   process.env.VITE_SUPABASE_URL = 'https://demo.supabase.co';
   process.env.VITE_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_demo';
 
   const originalFetch = globalThis.fetch;
-  const edgeCalls: Array<{url: string; auth?: string}> = [];
+  const edgeCalls: Array<{url: string; auth?: string; body?: string}> = [];
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const headers = (init?.headers ?? {}) as Record<string, string>;
-    edgeCalls.push({url, auth: headers.Authorization});
+    edgeCalls.push({
+      url,
+      auth: headers.Authorization,
+      body: typeof init?.body === 'string' ? init.body : undefined,
+    });
 
-    if (url === 'https://demo.supabase.co/functions/v1/device-pair') {
+    if (url === 'https://demo.supabase.co/functions/v1/create-device-pairing') {
       if (headers.Authorization !== 'Bearer sb_jwt_123') {
         return jsonResponse({detail: 'Unauthorized'}, 401);
       }
@@ -286,8 +414,15 @@ test('cloudApi uses Supabase RLS queries & Edge Functions for pairing, diagnoses
       });
     }
 
-    if (url === 'https://demo.supabase.co/functions/v1/device-disconnect') {
-      return jsonResponse({disconnected: true, device_id: 'dev-1'});
+    if (url === 'https://demo.supabase.co/functions/v1/cancel-diagnosis-job') {
+      return jsonResponse({
+        cancelled: true,
+        job: {id: 'job-1', status: 'cancelled', completed_at: '2026-12-10T08:05:00Z'},
+      });
+    }
+
+    if (url === 'https://demo.supabase.co/functions/v1/agent-disconnect') {
+      return jsonResponse({disconnected: true, revoked: true, device_id: 'dev-1'});
     }
 
     return jsonResponse({detail: 'Not found'}, 404);
@@ -307,9 +442,31 @@ test('cloudApi uses Supabase RLS queries & Edge Functions for pairing, diagnoses
     const devices = await fetchCloudDevices('sb_jwt_123', client);
     assert.equal(devices.length, 1);
     assert.equal(devices[0].device_name, 'Laptop Kerja');
+    assert.equal(devices[0].effective_online, true);
+    assert.equal(devices[0].processor_name, 'Intel Core i7-12700H');
 
     const syncStatus = await fetchCloudSyncStatus('sb_jwt_123', client);
     assert.equal(syncStatus.total_synced_diagnoses, 1);
+    assert.equal(syncStatus.online_devices, 1);
+
+    const createdJob = await createCloudDiagnosisJob(
+      {deviceId: 'dev-1', categoryId: 'performa', symptomIds: ['g01', 'G02', 'INVALID']},
+      client,
+    );
+    assert.equal(createdJob.id, 'job-1');
+    const jobInsert = insertedCalls.find((c) => c.table === 'diagnosis_jobs');
+    assert.ok(jobInsert);
+    assert.deepEqual((jobInsert.payload as {requested_symptoms: string[]}).requested_symptoms, [
+      'G01',
+      'G02',
+    ]);
+
+    const jobList = await fetchCloudDiagnosisJobs({deviceId: 'dev-1'}, client);
+    assert.equal(jobList.length, 1);
+
+    const cancelRes = await cancelCloudDiagnosisJob('sb_jwt_123', 'job-1', client);
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(cancelRes.job.status, 'cancelled');
 
     const list = await fetchCloudDiagnoses('sb_jwt_123', {deviceId: 'dev-1'}, client);
     assert.equal(list.length, 1);
@@ -340,14 +497,20 @@ test('cloudApi uses Supabase RLS queries & Edge Functions for pairing, diagnoses
       client,
     );
     assert.ok(saved?.id);
-    assert.ok(insertedCalls.some((item) => item.table === 'diagnoses'));
+    const diagInsert = insertedCalls.find((item) => item.table === 'diagnoses');
+    assert.ok(diagInsert);
+    assert.equal((diagInsert.payload as {source_type: string}).source_type, 'manual');
+    const resultInsert = insertedCalls.find((item) => item.table === 'diagnosis_results');
+    assert.ok(resultInsert);
+    assert.equal((resultInsert.payload as Array<{rule_code: string}>)[0].rule_code, 'R01');
 
     await deleteCloudDiagnosis('diag-to-delete', client);
     assert.deepEqual(deletedCalls[0], {table: 'diagnoses', id: 'diag-to-delete'});
 
     const disc = await disconnectCloudDevice('sb_jwt_123', 'dev-1', client);
     assert.equal(disc.disconnected, true);
-    assert.ok(edgeCalls.some((c) => c.url.endsWith('/functions/v1/device-disconnect')));
+    assert.equal(disc.revoked, true);
+    assert.ok(edgeCalls.some((c) => c.url.endsWith('/functions/v1/agent-disconnect')));
   } finally {
     globalThis.fetch = originalFetch;
     if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
@@ -357,7 +520,7 @@ test('cloudApi uses Supabase RLS queries & Edge Functions for pairing, diagnoses
   }
 });
 
-test('subscribeCloudUpdates subscribes to Supabase Realtime channel and falls back to polling when unconfigured', async () => {
+test('subscribeCloudUpdates subscribes to diagnosis_jobs, diagnoses, and devices Realtime tables with polling fallback', async () => {
   const originalWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
   let timerTriggered = 0;
 
@@ -389,12 +552,14 @@ test('subscribeCloudUpdates subscribes to Supabase Realtime channel and falls ba
 
     let realtimeMode = '';
     let realtimeUpdates = 0;
-    const realtimeTrigger: {fn: (() => void) | null} = {fn: null};
+    const subscribedTables: string[] = [];
+    const callbacks: Array<() => void> = [];
     const mockRealtimeClient = {
       channel() {
         const ch = {
-          on(_type: string, _filter: unknown, cb: () => void) {
-            realtimeTrigger.fn = cb;
+          on(_type: string, filter: {table?: string}, cb: () => void) {
+            if (filter?.table) subscribedTables.push(filter.table);
+            callbacks.push(cb);
             return ch;
           },
           subscribe(statusCb: (status: string) => void) {
@@ -420,8 +585,9 @@ test('subscribeCloudUpdates subscribes to Supabase Realtime channel and falls ba
       },
     });
     assert.equal(realtimeMode, 'supabase_realtime');
-    realtimeTrigger.fn?.();
-    assert.equal(realtimeUpdates, 1);
+    assert.deepEqual(subscribedTables, ['diagnosis_jobs', 'diagnoses', 'devices']);
+    callbacks.forEach((cb) => cb());
+    assert.equal(realtimeUpdates, 3);
     unsubRealtime();
   } finally {
     if (originalWindowDesc) {

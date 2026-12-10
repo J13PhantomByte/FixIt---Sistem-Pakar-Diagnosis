@@ -16,10 +16,13 @@ export interface AuthenticatedDevice {
   os_version: string;
   architecture: string;
   hostname: string;
+  processor_name: string | null;
   agent_version: string;
   device_status: string;
+  is_online: boolean;
   last_seen_at: string;
   last_sync_at: string | null;
+  credential_id: string;
 }
 
 export function getServiceClient(): SupabaseClient {
@@ -70,7 +73,7 @@ export async function verifyUserJwt(
   };
 }
 
-export async function verifyDeviceToken(
+export async function verifyDeviceCredential(
   req: Request,
   serviceClient: SupabaseClient,
 ): Promise<AuthenticatedDevice | null> {
@@ -80,18 +83,39 @@ export async function verifyDeviceToken(
   }
 
   const tokenHash = await sha256Hex(token, true);
-  const {data, error} = await serviceClient
-    .from('devices')
-    .select(
-      'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, agent_version, device_status, last_seen_at, last_sync_at, revoked_at',
-    )
-    .eq('device_token_hash', tokenHash)
-    .eq('device_status', 'active')
+  const {data: cred, error: credErr} = await serviceClient
+    .from('device_credentials')
+    .select('id, device_id, expires_at, revoked_at')
+    .eq('credential_hash', tokenHash)
     .is('revoked_at', null)
     .maybeSingle();
 
-  if (error || !data) {
+  if (credErr || !cred) {
     return null;
   }
-  return data as AuthenticatedDevice;
+
+  if (cred.expires_at && new Date(cred.expires_at).getTime() <= Date.now()) {
+    return null;
+  }
+
+  const {data: device, error: devErr} = await serviceClient
+    .from('devices')
+    .select(
+      'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, is_online, last_seen_at, last_sync_at, revoked_at',
+    )
+    .eq('id', cred.device_id)
+    .is('revoked_at', null)
+    .neq('device_status', 'revoked')
+    .maybeSingle();
+
+  if (devErr || !device) {
+    return null;
+  }
+
+  return {
+    ...(device as Omit<AuthenticatedDevice, 'credential_id'>),
+    credential_id: cred.id,
+  };
 }
+
+export const verifyDeviceToken = verifyDeviceCredential;

@@ -1,6 +1,12 @@
 import {buildCorsHeaders, handlePreflight, jsonError, jsonResponse} from '../_shared/cors.ts';
+import {
+  VALID_DIAGNOSIS_STATUSES,
+  VALID_RULE_CODES,
+  VALID_SEVERITIES,
+  VALID_SYMPTOM_CODES,
+} from '../_shared/knowledgeBaseCatalog.ts';
 import {checkRateLimit} from '../_shared/rateLimit.ts';
-import {getServiceClient, verifyDeviceToken} from '../_shared/supabase.ts';
+import {getServiceClient, verifyDeviceCredential} from '../_shared/supabase.ts';
 import {cleanText, isValidUuid, readJsonBody} from '../_shared/validation.ts';
 
 function asArray(val: unknown): unknown[] {
@@ -26,18 +32,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
   try {
     serviceClient = getServiceClient();
   } catch {
-    return jsonError(500, 'Konfigurasi server sinkronisasi belum lengkap.', corsHeaders);
+    return jsonError(500, 'Konfigurasi server penyimpanan hasil belum lengkap.', corsHeaders);
   }
 
-  const device = await verifyDeviceToken(req, serviceClient);
+  const device = await verifyDeviceCredential(req, serviceClient);
   if (!device) {
-    return jsonError(401, 'Token perangkat tidak valid atau telah dicabut.', corsHeaders);
+    return jsonError(401, 'Kredensial perangkat tidak valid, kedaluwarsa, atau telah dicabut.', corsHeaders);
   }
 
-  const rate = checkRateLimit(`diag_sync:${device.id}`, 60, 60_000);
+  const rate = checkRateLimit(`agent_submit:${device.id}`, 60, 60_000);
   if (rate.limited) {
     return jsonResponse(
-      {detail: 'Frekuensi sinkronisasi perangkat terlalu tinggi. Coba beberapa detik lagi.'},
+      {detail: 'Frekuensi pengiriman hasil diagnosis terlalu tinggi.'},
       429,
       {...corsHeaders, 'Retry-After': String(rate.retryAfterSeconds)},
     );
@@ -50,19 +56,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const body = parsedBody.data;
 
   if (body.consent_granted !== true) {
-    return jsonError(
-      400,
-      'Persetujuan pengguna wajib diberikan sebelum sinkronisasi diagnosis.',
-      corsHeaders,
-    );
+    return jsonError(400, 'Persetujuan pengguna wajib diberikan sebelum sinkronisasi diagnosis.', corsHeaders);
   }
 
   if (body.device_id !== undefined && body.device_id !== null && body.device_id !== device.id) {
-    return jsonError(
-      403,
-      'device_id pada payload tidak cocok dengan kredensial perangkat aktif.',
-      corsHeaders,
-    );
+    return jsonError(403, 'device_id pada payload tidak cocok dengan kredensial perangkat aktif.', corsHeaders);
   }
 
   const diagnosisId = cleanText(body.diagnosis_id, 64, '');
@@ -70,9 +68,53 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonError(422, 'diagnosis_id wajib berupa UUID yang valid.', corsHeaders);
   }
 
+  const rawJobId = body.job_id !== undefined && body.job_id !== null ? cleanText(body.job_id, 64, '') : '';
+  if (rawJobId && !isValidUuid(rawJobId)) {
+    return jsonError(422, 'job_id wajib berupa UUID yang valid.', corsHeaders);
+  }
+
+  const diagnosisStatus = cleanText(body.status, 40, 'no_match');
+  if (!VALID_DIAGNOSIS_STATUSES.has(diagnosisStatus)) {
+    return jsonError(422, 'Status hasil diagnosis tidak dikenal.', corsHeaders);
+  }
+
   const headerIdem = cleanText(req.headers.get('x-idempotency-key'), 128, '');
   const idempotencyKey = headerIdem || cleanText(body.idempotency_key, 128, '') || diagnosisId;
   const nowIso = new Date().toISOString();
+
+  // Check if job exists & belongs to this device when job_id is supplied
+  if (rawJobId) {
+    const {data: job, error: jobErr} = await serviceClient
+      .from('diagnosis_jobs')
+      .select('id, device_id, user_id, status, result_id')
+      .eq('id', rawJobId)
+      .maybeSingle();
+
+    if (jobErr || !job) {
+      return jsonError(404, 'Diagnosis job tidak ditemukan.', corsHeaders);
+    }
+    if (job.device_id !== device.id) {
+      return jsonError(403, 'Job ini tidak dimiliki oleh perangkat aktif.', corsHeaders);
+    }
+    if (job.status === 'completed' && job.result_id) {
+      return jsonResponse(
+        {
+          synced: true,
+          id: job.result_id,
+          diagnosis_id: job.result_id,
+          job_id: job.id,
+          device_id: device.id,
+          synced_at: nowIso,
+          duplicate: true,
+        },
+        200,
+        corsHeaders,
+      );
+    }
+    if (job.status !== 'claimed' && job.status !== 'running') {
+      return jsonError(409, `Job tidak dapat diselesaikan karena berstatus '${job.status}'.`, corsHeaders);
+    }
+  }
 
   // Enforce idempotency on (device_id, idempotency_key)
   const {data: existingDiag} = await serviceClient
@@ -83,12 +125,24 @@ Deno.serve(async (req: Request): Promise<Response> => {
     .maybeSingle();
 
   if (existingDiag) {
-    await serviceClient.from('devices').update({last_seen_at: nowIso}).eq('id', device.id);
+    if (rawJobId) {
+      await serviceClient
+        .from('diagnosis_jobs')
+        .update({status: 'completed', result_id: existingDiag.id, completed_at: nowIso, updated_at: nowIso})
+        .eq('id', rawJobId)
+        .eq('device_id', device.id);
+    }
+    await serviceClient
+      .from('devices')
+      .update({last_seen_at: nowIso, is_online: true, device_status: 'active'})
+      .eq('id', device.id);
+
     return jsonResponse(
       {
         synced: true,
         id: existingDiag.id,
         diagnosis_id: existingDiag.id,
+        job_id: rawJobId || null,
         device_id: existingDiag.device_id,
         synced_at: existingDiag.synced_at ?? nowIso,
         duplicate: true,
@@ -102,6 +156,24 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const selectedSymptoms = asArray(body.selected_symptoms);
   const unknownSymptoms = asArray(body.unknown_symptoms);
   const evidenceItems = asArray(body.evidence);
+
+  // Validate rule_id & symptom codes against official Knowledge Base catalog
+  for (const rawSym of selectedSymptoms) {
+    if (rawSym && typeof rawSym === 'object') {
+      const code = cleanText((rawSym as Record<string, unknown>).id, 16, '').toUpperCase();
+      if (code && !VALID_SYMPTOM_CODES.has(code)) {
+        return jsonError(422, `Kode gejala '${code}' tidak terdaftar dalam Knowledge Base.`, corsHeaders);
+      }
+    }
+  }
+  for (const rawRule of matchedRules) {
+    if (rawRule && typeof rawRule === 'object') {
+      const ruleCode = cleanText((rawRule as Record<string, unknown>).rule_id, 16, '').toUpperCase();
+      if (!ruleCode || !VALID_RULE_CODES.has(ruleCode)) {
+        return jsonError(422, `Kode aturan '${ruleCode || '-'}' tidak terdaftar dalam Knowledge Base.`, corsHeaders);
+      }
+    }
+  }
 
   const topRule =
     matchedRules.length > 0 && typeof matchedRules[0] === 'object' && matchedRules[0] !== null
@@ -120,7 +192,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
         ? asNumber(topRule.match_percentage, 0)
         : 0;
 
-  const diagnosisStatus = cleanText(body.status, 40, 'no_match');
   const diagnosisSummary = cleanText(
     body.summary_message,
     1000,
@@ -135,6 +206,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     id: diagnosisId,
     user_id: device.user_id,
     device_id: device.id,
+    job_id: rawJobId || null,
     idempotency_key: idempotencyKey,
     category_id: categoryId,
     source_type: 'local_agent',
@@ -157,19 +229,20 @@ Deno.serve(async (req: Request): Promise<Response> => {
   });
 
   if (insertDiagErr) {
-    // Handle concurrent duplicate insert cleanly via existing record check
     const {data: raceDiag} = await serviceClient
       .from('diagnoses')
       .select('id, device_id, synced_at')
       .eq('device_id', device.id)
       .eq('idempotency_key', idempotencyKey)
       .maybeSingle();
+
     if (raceDiag) {
       return jsonResponse(
         {
           synced: true,
           id: raceDiag.id,
           diagnosis_id: raceDiag.id,
+          job_id: rawJobId || null,
           device_id: raceDiag.device_id,
           synced_at: raceDiag.synced_at ?? nowIso,
           duplicate: true,
@@ -181,7 +254,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonError(500, 'Gagal menyimpan hasil diagnosis ke database cloud.', corsHeaders);
   }
 
-  // Map observed values from evidence to matching symptom codes
   const observedByFact = new Map<string, string>();
   for (const item of evidenceItems) {
     if (item && typeof item === 'object') {
@@ -198,7 +270,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   for (const sym of selectedSymptoms) {
     if (sym && typeof sym === 'object') {
       const s = sym as Record<string, unknown>;
-      const code = cleanText(s.id, 32, '');
+      const code = cleanText(s.id, 32, '').toUpperCase();
       if (!code) continue;
       symptomRows.push({
         diagnosis_id: diagnosisId,
@@ -235,17 +307,20 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const solutions = asArray(rule.solutions).map((step) => cleanText(step, 500, '')).filter(Boolean);
     const reasonText = cleanText(rule.reason, 2000, '');
     const conclusionText = cleanText(rule.conclusion, 1000, cleanText(rule.title, 240, 'Aturan Cocok'));
+    const rawSeverity = cleanText(rule.severity, 32, 'sedang').toLowerCase();
+    const priority = VALID_SEVERITIES.has(rawSeverity) ? rawSeverity : 'sedang';
+
     resultRows.push({
       diagnosis_id: diagnosisId,
-      rule_code: cleanText(rule.rule_id, 32, `R${index + 1}`),
+      rule_code: cleanText(rule.rule_id, 32, `R${index + 1}`).toUpperCase(),
       title: cleanText(rule.title, 240, 'Hasil Diagnosis'),
       category_id: cleanText(rule.category_id, 64, 'umum'),
       category_name: cleanText(rule.category_name, 120, 'Umum'),
       suspected_cause: conclusionText,
       recommendation: solutions[0] ?? reasonText,
       solutions,
-      priority: cleanText(rule.severity, 32, 'sedang'),
-      match_type: cleanText(rule.match_type, 32, 'partial'),
+      priority,
+      match_type: cleanText(rule.match_type, 32, 'partial') === 'full' ? 'full' : 'partial',
       match_label: cleanText(rule.match_label, 80, 'Terpenuhi Sebagian'),
       match_percentage: Math.max(0, Math.min(100, asNumber(rule.match_percentage, 0))),
       matched_count: Math.max(0, Math.trunc(asNumber(rule.matched_count, 0))),
@@ -262,11 +337,26 @@ Deno.serve(async (req: Request): Promise<Response> => {
     await serviceClient.from('diagnosis_results').insert(resultRows);
   }
 
+  if (rawJobId) {
+    await serviceClient
+      .from('diagnosis_jobs')
+      .update({
+        status: 'completed',
+        result_id: diagnosisId,
+        completed_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq('id', rawJobId)
+      .eq('device_id', device.id);
+  }
+
   await serviceClient
     .from('devices')
     .update({
       last_seen_at: nowIso,
       last_sync_at: nowIso,
+      is_online: true,
+      device_status: 'active',
       agent_version: agentVersion,
     })
     .eq('id', device.id);
@@ -276,6 +366,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       synced: true,
       id: diagnosisId,
       diagnosis_id: diagnosisId,
+      job_id: rawJobId || null,
       device_id: device.id,
       synced_at: nowIso,
       duplicate: false,

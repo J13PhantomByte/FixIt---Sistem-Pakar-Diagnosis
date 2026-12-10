@@ -12,9 +12,8 @@ export interface CloudUpdatesSubscriptionOptions {
 }
 
 /**
- * Berlangganan pembaruan diagnosis dan status perangkat melalui Supabase Realtime (postgres_changes)
- * menggunakan klien @supabase/supabase-js terpusat, dengan fallback polling otomatis jika kanal WebSocket
- * belum aktif atau lingkungan belum mengonfigurasi Supabase.
+ * Berlangganan pembaruan diagnosis_jobs, diagnoses, dan status devices melalui Supabase Realtime
+ * (postgres_changes) dengan fallback polling otomatis apabila kanal WebSocket tidak aktif.
  */
 export function subscribeCloudUpdates({
   enabled,
@@ -53,6 +52,9 @@ export function subscribeCloudUpdates({
   try {
     channel = client
       .channel('fixit-cloud-dashboard')
+      .on('postgres_changes', {event: '*', schema: 'public', table: 'diagnosis_jobs'}, () => {
+        if (!closed) onUpdate();
+      })
       .on('postgres_changes', {event: '*', schema: 'public', table: 'diagnoses'}, () => {
         if (!closed) onUpdate();
       })

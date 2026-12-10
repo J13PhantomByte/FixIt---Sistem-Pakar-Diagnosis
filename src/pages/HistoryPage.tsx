@@ -183,7 +183,10 @@ export function HistoryPage({
           <div>
             <p className="font-mono-tabular text-xs text-[#94A3B8]">
               Arsip Riwayat ·{' '}
-              {selectedDetail.source_type === 'telemetry' ? 'Telemetri Agent' : 'Input Manual'} ·{' '}
+              {selectedDetail.source_type === 'local_agent' ||
+              selectedDetail.source_type === 'telemetry'
+                ? 'Diagnosis Agent PC (Cloud)'
+                : 'Input Manual'}{' '}
               {formatDateTimeId(selectedDetail.created_at)}
             </p>
             <h1 className="mt-1 text-2xl font-bold text-[#F8FAFC]">Detail Riwayat Diagnosis</h1>
@@ -403,7 +406,9 @@ export function HistoryPage({
                   <span>{formatDateTimeId(item.created_at)}</span>
                   <span aria-hidden="true">·</span>
                   <span className="text-[#14B8A6]">
-                    {item.source_type === 'telemetry' ? 'Telemetri Agent' : 'Input Manual'}
+                    {item.source_type === 'local_agent' || item.source_type === 'telemetry'
+                      ? 'Agent PC (Cloud)'
+                      : 'Input Manual'}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>{item.symptom_count} fakta/gejala</span>

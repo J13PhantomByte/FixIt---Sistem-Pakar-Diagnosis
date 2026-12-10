@@ -49,6 +49,7 @@ def run_local_diagnosis(
     category_id: str | None = None,
     device_id: str | None = None,
     diagnosis_id: str | None = None,
+    job_id: str | None = None,
     consent_granted: bool = True,
 ) -> dict[str, Any]:
     """Menjalankan Forward Chaining lokal dan membangun paket hasil diagnosis siap sinkronisasi."""
@@ -66,6 +67,7 @@ def run_local_diagnosis(
     if not fact_ids:
         result: dict[str, Any] = {
             "diagnosis_id": record_uuid,
+            "job_id": job_id,
             "idempotency_key": record_uuid,
             "timestamp": evaluated_at,
             "diagnosed_at": evaluated_at,
@@ -123,6 +125,7 @@ def run_local_diagnosis(
                 aggregated_solutions.append(step)
 
     fc_result["diagnosis_id"] = record_uuid
+    fc_result["job_id"] = job_id
     fc_result["idempotency_key"] = record_uuid
     fc_result["timestamp"] = evaluated_at
     fc_result["diagnosed_at"] = evaluated_at

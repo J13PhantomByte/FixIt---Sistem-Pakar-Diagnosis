@@ -1,17 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec untuk membangun FixIt-Diagnostic-Agent.exe di Windows."""
+"""PyInstaller spec untuk membangun FixIt-Diagnostic-Agent.exe di Windows (Visible Terminal)."""
 
 from PyInstaller.utils.hooks import collect_submodules
 
 hidden_imports = (
-    collect_submodules("uvicorn")
-    + collect_submodules("fastapi")
-    + collect_submodules("starlette")
-    + collect_submodules("pydantic")
-    + collect_submodules("pydantic_core")
-    + collect_submodules("anyio")
+    collect_submodules("httpx")
+    + collect_submodules("httpcore")
     + collect_submodules("h11")
+    + collect_submodules("anyio")
     + collect_submodules("sniffio")
+    + collect_submodules("certifi")
     + collect_submodules("psutil")
     + collect_submodules("agent")
     + collect_submodules("backend.app.knowledge_base")
@@ -27,7 +25,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "numpy", "pandas"],
+    excludes=["tkinter", "matplotlib", "numpy", "pandas", "fastapi", "uvicorn", "starlette"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

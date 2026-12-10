@@ -1,3 +1,6 @@
--- Referensi Skema PostgreSQL FixIt (Canonical Source: supabase/migrations/202612100001_initial_fixit_schema.sql)
--- Gunakan Supabase CLI (`supabase db push`) atau jalankan isi migrasi `supabase/migrations/202612100001_initial_fixit_schema.sql` di Supabase SQL Editor.
--- Skema ini menggunakan `auth.users` Supabase Auth sebagai sumber kebenaran akun pengguna (tanpa tabel password kustom).
+-- Referensi Skema PostgreSQL FixIt (Canonical Source):
+--   1. supabase/migrations/202612100001_initial_fixit_schema.sql
+--   2. supabase/migrations/202612100002_cloud_jobs_and_credentials.sql
+-- Terapkan kedua migrasi secara berurutan melalui `supabase db push` atau Supabase SQL Editor.
+-- Skema mencakup: profiles (auth.users), devices, device_credentials, device_pairings,
+-- diagnosis_jobs (termasuk claim_next_diagnosis_job), diagnoses, diagnosis_symptoms, diagnosis_results.

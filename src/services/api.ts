@@ -5,7 +5,7 @@ import {
   RULES,
   SYMPTOMS,
 } from '../data/knowledgeBase';
-import {diagnoseTelemetrySnapshot, runForwardChaining} from '../engine/forwardChaining';
+import {runForwardChaining} from '../engine/forwardChaining';
 import {getEdgeFunctionsBaseUrl, getSupabaseClient, getSupabaseConfig} from '../lib/supabase';
 import type {
   AgentReleaseInfo,
@@ -38,7 +38,7 @@ export class ApiError extends Error {
 const GUEST_HISTORY_KEY = 'fixit_guest_diagnosis_history_v1';
 const REPO_URL = 'https://github.com/J13PhantomByte/FixIt---Sistem-Pakar-Diagnosis';
 const RELEASES_PAGE_URL = `${REPO_URL}/releases`;
-const FALLBACK_AGENT_VERSION = '1.1.0';
+const FALLBACK_AGENT_VERSION = '2.0.0';
 
 function readGuestHistoryRecords(): HistoryRecordDetail[] {
   if (typeof window === 'undefined' || !window.localStorage) {
@@ -67,7 +67,7 @@ function writeGuestHistoryRecords(records: HistoryRecordDetail[]): void {
 
 function saveGuestDiagnosisRecord(
   result: DiagnosisResponse,
-  sourceType: 'manual' | 'telemetry',
+  sourceType: 'manual' = 'manual',
   telemetrySnapshot: HardwareSnapshot | null = null,
 ): {id: string; created_at: string} {
   const id =
@@ -157,7 +157,6 @@ export async function runDiagnosis(params: {
     const savedCloud = client
       ? await saveWebDiagnosisToSupabase({
           result,
-          sourceType: 'manual',
           knowledgeBaseVersion: KNOWLEDGE_BASE_VERSION,
         }).catch(() => null)
       : null;
@@ -170,41 +169,6 @@ export async function runDiagnosis(params: {
       const savedGuest = saveGuestDiagnosisRecord(result, 'manual', null);
       result.history_id = savedGuest.id;
       result.diagnosis_id = savedGuest.id;
-      result.created_at = savedGuest.created_at;
-    }
-  }
-
-  return result;
-}
-
-export async function diagnoseTelemetry(params: {
-  consentGranted: boolean;
-  saveHistory: boolean;
-  telemetry: HardwareSnapshot;
-}): Promise<DiagnosisResponse> {
-  if (!params.consentGranted) {
-    throw new ApiError('Persetujuan pengguna wajib diberikan sebelum memproses telemetri.', 422);
-  }
-
-  const result = diagnoseTelemetrySnapshot(params.telemetry);
-
-  if (params.saveHistory) {
-    const client = getSupabaseClient();
-    const savedCloud = client
-      ? await saveWebDiagnosisToSupabase({
-          result,
-          sourceType: 'telemetry',
-          telemetrySnapshot: params.telemetry,
-          knowledgeBaseVersion: KNOWLEDGE_BASE_VERSION,
-        }).catch(() => null)
-      : null;
-
-    if (savedCloud) {
-      result.history_id = savedCloud.id;
-      result.created_at = savedCloud.created_at;
-    } else {
-      const savedGuest = saveGuestDiagnosisRecord(result, 'telemetry', params.telemetry);
-      result.history_id = savedGuest.id;
       result.created_at = savedGuest.created_at;
     }
   }

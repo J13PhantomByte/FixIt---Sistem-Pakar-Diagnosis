@@ -1,6 +1,6 @@
 # FixIt Supabase Project Configuration
 # Edge Functions perform explicit cryptographic verification of Supabase User JWTs
-# and revocable Device Tokens (fxt_dev_...) inside each function handler.
+# and revocable Device Credentials (fxt_dev_...) stored hashed in public.device_credentials.
 
 [api]
 enabled = true
@@ -8,19 +8,28 @@ enabled = true
 [auth]
 enabled = true
 
-[functions.device-pair]
+[functions.create-device-pairing]
 verify_jwt = false
 
-[functions.device-register]
+[functions.agent-pair]
 verify_jwt = false
 
-[functions.diagnosis-sync]
+[functions.agent-poll-jobs]
 verify_jwt = false
 
-[functions.device-status]
+[functions.agent-update-job]
 verify_jwt = false
 
-[functions.device-disconnect]
+[functions.agent-submit-result]
+verify_jwt = false
+
+[functions.agent-heartbeat]
+verify_jwt = false
+
+[functions.cancel-diagnosis-job]
+verify_jwt = false
+
+[functions.agent-disconnect]
 verify_jwt = false
 
 [functions.agent-releases]

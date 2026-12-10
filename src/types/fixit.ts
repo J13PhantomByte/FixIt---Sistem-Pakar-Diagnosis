@@ -4,25 +4,8 @@ export type OsFamily = 'windows' | 'macos' | 'linux';
 
 export type SensorStatus = 'normal' | 'warning' | 'critical' | 'unsupported' | 'unknown';
 
-export type AgentLifecycleState =
-  | 'checking'
-  | 'not_running'
-  | 'unreachable'
-  | 'permission_denied'
-  | 'permission_required'
-  | 'cors_rejected'
-  | 'connection_failed'
-  | 'pairing_required'
-  | 'connecting'
-  | 'pairing_successful'
-  | 'pairing_failed'
-  | 'auth_failed'
-  | 'connected'
-  | 'scanning'
-  | 'disconnected'
-  | 'scan_completed'
-  | 'telemetry_failed'
-  | 'scan_failed';
+export type DiagnosisJobStatus =
+  'pending' | 'claimed' | 'running' | 'completed' | 'failed' | 'expired' | 'cancelled';
 
 export interface Category {
   id: string;
@@ -216,19 +199,6 @@ export interface HardwareSnapshot {
   system: SystemTelemetry;
 }
 
-export interface AgentHealthResponse {
-  status: string;
-  service?: string;
-  version?: string;
-  agent_name: string;
-  agent_version: string;
-  os_family: OsFamily | 'unknown';
-  paired: boolean;
-  requires_pairing: boolean;
-  pairing_expires_in_seconds?: number;
-  read_only: boolean;
-}
-
 export interface ReleaseAssetInfo {
   name: string;
   download_url: string;
@@ -272,8 +242,12 @@ export interface CloudDevice {
   os_version: string;
   architecture: string;
   hostname: string;
+  processor_name: string | null;
   agent_version: string;
-  status: 'active' | 'revoked' | string;
+  status: 'active' | 'offline' | 'revoked' | string;
+  is_online: boolean;
+  effective_online: boolean;
+  heartbeat_timeout_seconds: number;
   paired_at: string;
   last_seen_at: string;
   last_sync_at: string | null;
@@ -288,10 +262,30 @@ export interface CloudPairingCodeResponse {
   device_label: string | null;
 }
 
+export interface DiagnosisJob {
+  id: string;
+  user_id: string;
+  device_id: string;
+  category_id: string | null;
+  requested_symptoms: string[];
+  status: DiagnosisJobStatus;
+  requested_at: string;
+  claimed_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  expires_at: string;
+  result_id: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface CloudSyncStatusResponse {
   scope?: string;
   total_devices: number;
   active_devices: number;
+  online_devices: number;
   total_synced_diagnoses: number;
   last_synced_at: string | null;
   devices: CloudDevice[];

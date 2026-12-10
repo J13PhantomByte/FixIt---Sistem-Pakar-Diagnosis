@@ -1,10 +1,4 @@
-const DEFAULT_ALLOWED_ORIGINS = [
-  'https://fixit-ten-orcin.vercel.app',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-];
+const DEFAULT_ALLOWED_ORIGINS = ['https://fixit-ten-orcin.vercel.app'];
 
 export function getAllowedOrigins(): Set<string> {
   const raw = Deno.env.get('FIXIT_ALLOWED_ORIGINS') ?? '';
@@ -26,7 +20,7 @@ export function buildCorsHeaders(req: Request): {
     Vary: 'Origin',
   };
 
-  // Non-browser clients (e.g. Windows .exe Diagnostic Agent) do not send an Origin header.
+  // Non-browser clients (Windows .exe Diagnostic Agent) do not send an Origin header.
   if (!origin) {
     return {allowed: true, headers: baseSecurityHeaders};
   }

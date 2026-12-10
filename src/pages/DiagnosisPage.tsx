@@ -126,7 +126,7 @@ export function DiagnosisPage({
       const message =
         err instanceof ApiError
           ? err.message
-          : 'Gagal memproses diagnosis. Pastikan backend Python aktif.';
+          : 'Gagal memproses diagnosis. Periksa kembali pilihan gejala atau koneksi Anda.';
       setSubmitError(message);
     } finally {
       setSubmitting(false);

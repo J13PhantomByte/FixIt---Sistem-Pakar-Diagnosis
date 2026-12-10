@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag rilis (contoh: v1.1.0)"
+        description: "Tag rilis (contoh: v2.0.0)"
         required: true
-        default: "v1.1.0"
+        default: "v2.0.0"
 
 permissions:
   contents: write

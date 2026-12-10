@@ -27,11 +27,7 @@ export function getSupabaseConfig(): SupabaseEnvConfig {
   if (rawUrl) {
     try {
       const parsed = new URL(rawUrl);
-      if (
-        parsed.protocol === 'https:' ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '127.0.0.1'
-      ) {
+      if (parsed.protocol === 'https:') {
         validUrl = rawUrl;
       }
     } catch {
@@ -51,8 +47,15 @@ export function isSupabaseConfigured(): boolean {
 }
 
 export function getEdgeFunctionsBaseUrl(overrideSupabaseUrl?: string): string {
-  const base = (overrideSupabaseUrl ?? getSupabaseConfig().url).replace(/\/+$/, '');
-  return base ? `${base}/functions/v1` : '';
+  const base = (overrideSupabaseUrl ?? getSupabaseConfig().url).trim().replace(/\/+$/, '');
+  if (!base) return '';
+  try {
+    const parsed = new URL(base);
+    if (parsed.protocol !== 'https:') return '';
+  } catch {
+    return '';
+  }
+  return base.endsWith('/functions/v1') ? base : `${base}/functions/v1`;
 }
 
 let cachedClient: SupabaseClient | null = null;
