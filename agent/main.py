@@ -48,11 +48,24 @@ def _get_log_file_path() -> Path:
     return Path.home() / ".fixit-agent" / "agent.log"
 
 
+def _close_logger_handlers(logger: logging.Logger) -> None:
+    """Mem-flush, menutup, dan melepas seluruh handler logger agar handle file agent.log dilepas di Windows."""
+    for handler in list(logger.handlers):
+        try:
+            handler.flush()
+        except Exception:
+            pass
+        try:
+            handler.close()
+        except Exception:
+            pass
+        logger.removeHandler(handler)
+
+
 def _setup_logger() -> logging.Logger:
     """Konfigurasi logger file aman tanpa pernah mencatat kode pairing atau token perangkat."""
     logger = logging.getLogger("fixit.agent")
-    if logger.handlers:
-        return logger
+    _close_logger_handlers(logger)
     logger.setLevel(logging.INFO)
     logger.propagate = False
     try:
@@ -449,14 +462,17 @@ def run_worker_loop(
 
 
 def main(argv: list[str] | None = None) -> int:
-    logger = _setup_logger()
-    args = parse_args(argv)
-
-    collector = HardwareCollector(min_interval_seconds=1.5)
-    local_store = LocalDiagnosisStore()
-    sync_client = CloudSyncClient(store=local_store)
+    logger = logging.getLogger("fixit.agent")
+    sync_client: CloudSyncClient | None = None
 
     try:
+        logger = _setup_logger()
+        args = parse_args(argv)
+
+        collector = HardwareCollector(min_interval_seconds=1.5)
+        local_store = LocalDiagnosisStore()
+        sync_client = CloudSyncClient(store=local_store)
+
         if args.install_autostart:
             ok, msg = set_windows_autostart(True)
             print(msg, file=sys.stdout if ok else sys.stderr)
@@ -585,7 +601,9 @@ def main(argv: list[str] | None = None) -> int:
             _pause_if_frozen_error(args.no_pause)
         return exit_code
     finally:
-        sync_client.close()
+        if sync_client is not None:
+            sync_client.close()
+        _close_logger_handlers(logger)
 
 
 if __name__ == "__main__":

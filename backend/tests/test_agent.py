@@ -223,26 +223,53 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
         # Tidak ada lagi argumen --port / server lokal; proses tanpa pairing harus keluar bersih (exit 1)
         import os
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            old_home = os.environ.get("HOME")
-            old_local = os.environ.get("LOCALAPPDATA")
-            os.environ["HOME"] = tmp_dir
-            os.environ["LOCALAPPDATA"] = tmp_dir
-            try:
-                env_code = agent_main(["--no-pause"])
-                self.assertEqual(env_code, 1)
-            finally:
-                if old_home is None:
-                    os.environ.pop("HOME", None)
-                else:
-                    os.environ["HOME"] = old_home
-                if old_local is None:
-                    os.environ.pop("LOCALAPPDATA", None)
-                else:
-                    os.environ["LOCALAPPDATA"] = old_local
-            self.assertFalse((repo_root / "agent" / "local_server.py").exists())
-            self.assertFalse((repo_root / "agent" / "fastapi_app.py").exists())
-            self.assertFalse((repo_root / "agent" / "windows_tray.py").exists())
+        agent_logger = logging.getLogger("fixit.agent")
+        prev_handlers = list(agent_logger.handlers)
+        prev_level = agent_logger.level
+        prev_propagate = agent_logger.propagate
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                old_home = os.environ.get("HOME")
+                old_userprofile = os.environ.get("USERPROFILE")
+                old_local = os.environ.get("LOCALAPPDATA")
+                os.environ["HOME"] = tmp_dir
+                os.environ["USERPROFILE"] = tmp_dir
+                os.environ["LOCALAPPDATA"] = tmp_dir
+                try:
+                    env_code = agent_main(["--no-pause"])
+                    self.assertEqual(env_code, 1)
+                    self.assertEqual(agent_logger.handlers, [])
+                    expected_log = (
+                        Path(tmp_dir) / "FixItDiagnosticAgent" / "agent.log"
+                        if os.name == "nt"
+                        else Path(tmp_dir) / ".fixit-agent" / "agent.log"
+                    )
+                    self.assertTrue(expected_log.exists())
+                finally:
+                    if old_home is None:
+                        os.environ.pop("HOME", None)
+                    else:
+                        os.environ["HOME"] = old_home
+                    if old_userprofile is None:
+                        os.environ.pop("USERPROFILE", None)
+                    else:
+                        os.environ["USERPROFILE"] = old_userprofile
+                    if old_local is None:
+                        os.environ.pop("LOCALAPPDATA", None)
+                    else:
+                        os.environ["LOCALAPPDATA"] = old_local
+                self.assertFalse((repo_root / "agent" / "local_server.py").exists())
+                self.assertFalse((repo_root / "agent" / "fastapi_app.py").exists())
+                self.assertFalse((repo_root / "agent" / "windows_tray.py").exists())
+        finally:
+            for handler in list(agent_logger.handlers):
+                handler.close()
+                agent_logger.removeHandler(handler)
+            for handler in prev_handlers:
+                agent_logger.addHandler(handler)
+            agent_logger.setLevel(prev_level)
+            agent_logger.propagate = prev_propagate
 
     def test_08_worker_loop_claims_executes_job_and_disconnects_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -295,27 +322,30 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
             stop_event = threading.Event()
             logger = logging.getLogger("test.agent.worker")
 
-            exit_code = run_worker_loop(
-                collector=collector,
-                local_store=store,
-                sync_client=client,
-                device_info=device_info,
-                poll_interval_seconds=2.0,
-                heartbeat_interval_seconds=20.0,
-                stop_event=stop_event,
-                logger=logger,
-                max_iterations=2,
-            )
-            self.assertEqual(exit_code, 0)
-            endpoints_called = [ev[0] for ev in events]
-            self.assertIn("POST:agent-heartbeat", endpoints_called)
-            self.assertIn("POST:agent-poll-jobs", endpoints_called)
-            self.assertIn("POST:agent-update-job", endpoints_called)
-            self.assertIn("POST:agent-submit-result", endpoints_called)
-            self.assertEqual(endpoints_called[-1], "POST:agent-disconnect")
-            self.assertFalse(events[-1][1].get("revoke"))
-            # Kredensial tetap ada setelah Ctrl+C offline disconnect (tidak revoked)
-            self.assertIsNotNone(creds.load())
+            try:
+                exit_code = run_worker_loop(
+                    collector=collector,
+                    local_store=store,
+                    sync_client=client,
+                    device_info=device_info,
+                    poll_interval_seconds=2.0,
+                    heartbeat_interval_seconds=20.0,
+                    stop_event=stop_event,
+                    logger=logger,
+                    max_iterations=2,
+                )
+                self.assertEqual(exit_code, 0)
+                endpoints_called = [ev[0] for ev in events]
+                self.assertIn("POST:agent-heartbeat", endpoints_called)
+                self.assertIn("POST:agent-poll-jobs", endpoints_called)
+                self.assertIn("POST:agent-update-job", endpoints_called)
+                self.assertIn("POST:agent-submit-result", endpoints_called)
+                self.assertEqual(endpoints_called[-1], "POST:agent-disconnect")
+                self.assertFalse(events[-1][1].get("revoke"))
+                # Kredensial tetap ada setelah Ctrl+C offline disconnect (tidak revoked)
+                self.assertIsNotNone(creds.load())
+            finally:
+                client.close()
 
             # Pastikan execute_claimed_job melaporkan kegagalan secara aman jika terjadi error
             def failing_transport(
@@ -329,16 +359,19 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 return 500, {"detail": "Cloud error"}
 
             fail_client = CloudSyncClient(store=store, credential_store=creds, transport=failing_transport)
-            ok = execute_claimed_job(
-                job={"id": "job-fail-1", "requested_symptoms": []},
-                collector=collector,
-                local_store=store,
-                sync_client=fail_client,
-                device_id="dev-worker-1",
-                logger=logger,
-            )
-            self.assertFalse(ok)
-            self.assertGreaterEqual(store.get_sync_summary()["unsynced_total"], 1)
+            try:
+                ok = execute_claimed_job(
+                    job={"id": "job-fail-1", "requested_symptoms": []},
+                    collector=collector,
+                    local_store=store,
+                    sync_client=fail_client,
+                    device_id="dev-worker-1",
+                    logger=logger,
+                )
+                self.assertFalse(ok)
+                self.assertGreaterEqual(store.get_sync_summary()["unsynced_total"], 1)
+            finally:
+                fail_client.close()
 
 
 if __name__ == "__main__":

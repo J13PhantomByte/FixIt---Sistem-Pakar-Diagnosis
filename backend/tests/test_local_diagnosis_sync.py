@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from pathlib import Path
 import secrets
 import tempfile
@@ -396,27 +398,72 @@ class TestLocalDiagnosisAndSupabaseSync(unittest.TestCase):
         self.assertEqual(summary_after["unsynced_total"], 0)
 
     def test_04_credential_store_saves_loads_and_clears_securely(self) -> None:
+        sample_creds = {
+            "device_id": "dev-123",
+            "device_token": "fxt_dev_secret_token",
+            "cloud_api_url": "https://demo.supabase.co/functions/v1/",
+            "device_name": "Lab Windows PC",
+        }
         cred_path = self._tmp_path / "creds" / "credentials.json"
         creds_store = AgentCredentialStore(storage_path=cred_path, use_windows_keyring=False)
-        backend = creds_store.save(
-            {
-                "device_id": "dev-123",
-                "device_token": "fxt_dev_secret_token",
-                "cloud_api_url": "https://demo.supabase.co/functions/v1/",
-                "device_name": "Lab Windows PC",
-            }
-        )
-        self.assertEqual(backend, "restricted_local_file")
-        loaded = creds_store.load()
-        self.assertIsNotNone(loaded)
-        assert loaded is not None
-        self.assertEqual(loaded["device_id"], "dev-123")
-        self.assertEqual(loaded["cloud_api_url"], "https://demo.supabase.co/functions/v1")
-        mode = cred_path.stat().st_mode & 0o777
-        self.assertEqual(mode, 0o600)
+        backend = creds_store.save(sample_creds)
 
-        creds_store.clear()
-        self.assertIsNone(creds_store.load())
+        if os.name == "nt":
+            self.assertEqual(backend, "windows_dpapi_file")
+            raw_on_disk = cred_path.read_text(encoding="utf-8")
+            self.assertNotIn("fxt_dev_secret_token", raw_on_disk)
+            self.assertNotIn("dev-123", raw_on_disk)
+            envelope = json.loads(raw_on_disk)
+            self.assertEqual(envelope.get("format"), "windows_dpapi_v1")
+            self.assertTrue(envelope.get("ciphertext_b64"))
+
+            loaded = creds_store.load()
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["device_id"], "dev-123")
+            self.assertEqual(loaded["device_token"], "fxt_dev_secret_token")
+            self.assertEqual(loaded["cloud_api_url"], "https://demo.supabase.co/functions/v1")
+
+            creds_store.clear()
+            self.assertIsNone(creds_store.load())
+            self.assertFalse(cred_path.exists())
+
+            # Pastikan Windows Credential Manager juga dapat menyimpan & menghapus tanpa meninggalkan file plaintext
+            keyring_path = self._tmp_path / "creds" / "keyring_fallback.json"
+            keyring_store = AgentCredentialStore(
+                storage_path=keyring_path,
+                target_name=f"FixItDiagnosticAgent/Test-{uuid.uuid4()}",
+                use_windows_keyring=True,
+            )
+            try:
+                kr_backend = keyring_store.save(sample_creds)
+                self.assertIn(kr_backend, {"windows_credential_manager", "windows_dpapi_file"})
+                if kr_backend == "windows_credential_manager":
+                    self.assertFalse(keyring_path.exists())
+                kr_loaded = keyring_store.load()
+                self.assertIsNotNone(kr_loaded)
+                assert kr_loaded is not None
+                self.assertEqual(kr_loaded["device_id"], "dev-123")
+                self.assertEqual(kr_loaded["device_token"], "fxt_dev_secret_token")
+            finally:
+                keyring_store.clear()
+                self.assertIsNone(keyring_store.load())
+        else:
+            self.assertEqual(backend, "restricted_local_file")
+            loaded = creds_store.load()
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["device_id"], "dev-123")
+            self.assertEqual(loaded["device_token"], "fxt_dev_secret_token")
+            self.assertEqual(loaded["cloud_api_url"], "https://demo.supabase.co/functions/v1")
+            dir_mode = cred_path.parent.stat().st_mode & 0o777
+            file_mode = cred_path.stat().st_mode & 0o777
+            self.assertEqual(dir_mode, 0o700)
+            self.assertEqual(file_mode, 0o600)
+
+            creds_store.clear()
+            self.assertIsNone(creds_store.load())
+            self.assertFalse(cred_path.exists())
 
     def test_05_full_cloud_job_lifecycle_offline_retry_cancel_and_revocation(self) -> None:
         edge_router = MockSupabaseEdgeRouter()
@@ -447,6 +494,7 @@ class TestLocalDiagnosisAndSupabaseSync(unittest.TestCase):
             credential_store=cred_store,
             transport=edge_transport,
         )
+        self.addCleanup(sync_client.close)
 
         telemetry = _sample_high_temp_ram_telemetry()
         device_info = extract_safe_device_info(telemetry)

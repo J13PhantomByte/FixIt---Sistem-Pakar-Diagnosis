@@ -8,6 +8,7 @@ dengan izin ketat 0600 pada direktori pribadi pengguna tanpa pernah mencetak tok
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import wintypes
 import json
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CREDENTIAL_TARGET = "FixItDiagnosticAgent/CloudSync"
+_DPAPI_FORMAT_V1 = "windows_dpapi_v1"
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 
 def default_agent_data_dir() -> Path:
@@ -23,6 +26,116 @@ def default_agent_data_dir() -> Path:
         base = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         return base / "FixItDiagnosticAgent"
     return Path.home() / ".fixit-agent"
+
+
+def _win_dpapi_protect(plaintext: bytes, entropy: bytes | None = None) -> bytes | None:
+    if os.name != "nt":
+        return None
+    try:
+        crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [
+                ("cbData", wintypes.DWORD),
+                ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+            ]
+
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        in_buf = (ctypes.c_ubyte * len(plaintext)).from_buffer_copy(plaintext)
+        in_blob = DATA_BLOB(len(plaintext), in_buf)
+
+        entropy_blob_ptr = None
+        if entropy:
+            ent_buf = (ctypes.c_ubyte * len(entropy)).from_buffer_copy(entropy)
+            ent_blob = DATA_BLOB(len(entropy), ent_buf)
+            entropy_blob_ptr = ctypes.byref(ent_blob)
+
+        out_blob = DATA_BLOB()
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(in_blob),
+            "FixItDiagnosticAgent",
+            entropy_blob_ptr,
+            None,
+            None,
+            _CRYPTPROTECT_UI_FORBIDDEN,
+            ctypes.byref(out_blob),
+        )
+        if not ok or not out_blob.pbData or int(out_blob.cbData) <= 0:
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, int(out_blob.cbData))
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
+
+
+def _win_dpapi_unprotect(ciphertext: bytes, entropy: bytes | None = None) -> bytes | None:
+    if os.name != "nt" or not ciphertext:
+        return None
+    try:
+        crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [
+                ("cbData", wintypes.DWORD),
+                ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+            ]
+
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        in_buf = (ctypes.c_ubyte * len(ciphertext)).from_buffer_copy(ciphertext)
+        in_blob = DATA_BLOB(len(ciphertext), in_buf)
+
+        entropy_blob_ptr = None
+        if entropy:
+            ent_buf = (ctypes.c_ubyte * len(entropy)).from_buffer_copy(entropy)
+            ent_blob = DATA_BLOB(len(entropy), ent_buf)
+            entropy_blob_ptr = ctypes.byref(ent_blob)
+
+        out_blob = DATA_BLOB()
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob),
+            None,
+            entropy_blob_ptr,
+            None,
+            None,
+            _CRYPTPROTECT_UI_FORBIDDEN,
+            ctypes.byref(out_blob),
+        )
+        if not ok or not out_blob.pbData or int(out_blob.cbData) <= 0:
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, int(out_blob.cbData))
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
 
 
 def _win_write_generic_credential(target_name: str, username: str, secret_blob: str) -> bool:
@@ -130,7 +243,7 @@ def _win_delete_generic_credential(target_name: str) -> bool:
 
 
 class AgentCredentialStore:
-    """Abstraksi penyimpanan kredensial cloud Agent yang aman."""
+    """Abstraksi penyimpanan kredensial cloud Agent yang aman lintas Windows dan POSIX."""
 
     def __init__(
         self,
@@ -141,6 +254,9 @@ class AgentCredentialStore:
         self.storage_path = storage_path or (default_agent_data_dir() / "credentials.json")
         self.target_name = target_name
         self.use_windows_keyring = (os.name == "nt") if use_windows_keyring is None else use_windows_keyring
+
+    def _dpapi_entropy(self) -> bytes:
+        return f"FixItDiagnosticAgent/{self.target_name}".encode("utf-8")
 
     def save(self, credentials: dict[str, Any]) -> str:
         """Menyimpan kredensial device pairing dan mengembalikan backend penyimpanan yang dipakai."""
@@ -154,13 +270,12 @@ class AgentCredentialStore:
         }
         serialized = json.dumps(clean_payload, ensure_ascii=False)
 
-        if self.use_windows_keyring:
-            if _win_write_generic_credential(
+        if os.name == "nt":
+            if self.use_windows_keyring and _win_write_generic_credential(
                 self.target_name,
                 clean_payload["device_id"] or "fixit-device",
                 serialized,
             ):
-                # Hapus file fallback lama jika pernah ada agar rahasia tidak tercecer
                 if self.storage_path.exists():
                     try:
                         self.storage_path.unlink()
@@ -168,21 +283,36 @@ class AgentCredentialStore:
                         pass
                 return "windows_credential_manager"
 
+            encrypted = _win_dpapi_protect(serialized.encode("utf-8"), entropy=self._dpapi_entropy())
+            if encrypted is None:
+                raise RuntimeError(
+                    "Gagal mengamankan kredensial Agent dengan Windows Credential Manager atau Windows DPAPI."
+                )
+            envelope = {
+                "format": _DPAPI_FORMAT_V1,
+                "ciphertext_b64": base64.b64encode(encrypted).decode("ascii"),
+            }
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            self.storage_path.write_text(json.dumps(envelope, ensure_ascii=False), encoding="utf-8")
+            return "windows_dpapi_file"
+
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.storage_path.parent, 0o700)
+        fd = os.open(
+            self.storage_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
         try:
-            os.chmod(self.storage_path.parent, 0o700)
-        except OSError:
-            pass
-        self.storage_path.write_text(serialized, encoding="utf-8")
-        try:
-            os.chmod(self.storage_path, 0o600)
-        except OSError:
-            pass
+            os.write(fd, serialized.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(self.storage_path, 0o600)
         return "restricted_local_file"
 
     def load(self) -> dict[str, Any] | None:
         """Membaca kredensial aktif bila perangkat sudah terpasang ke akun cloud."""
-        if self.use_windows_keyring:
+        if os.name == "nt" and self.use_windows_keyring:
             raw_win = _win_read_generic_credential(self.target_name)
             if raw_win:
                 try:
@@ -200,13 +330,35 @@ class AgentCredentialStore:
             return None
         if not isinstance(parsed, dict):
             return None
+
+        if os.name == "nt":
+            if parsed.get("format") != _DPAPI_FORMAT_V1:
+                return None
+            ciphertext_b64 = parsed.get("ciphertext_b64")
+            if not isinstance(ciphertext_b64, str) or not ciphertext_b64:
+                return None
+            try:
+                ciphertext = base64.b64decode(ciphertext_b64.encode("ascii"), validate=True)
+            except Exception:
+                return None
+            decrypted = _win_dpapi_unprotect(ciphertext, entropy=self._dpapi_entropy())
+            if not decrypted:
+                return None
+            try:
+                inner = json.loads(decrypted.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            if not isinstance(inner, dict) or not inner.get("device_id") or not inner.get("device_token"):
+                return None
+            return inner
+
         if not parsed.get("device_id") or not parsed.get("device_token"):
             return None
         return parsed
 
     def clear(self) -> None:
         """Menghapus seluruh kredensial tersimpan saat perangkat diputus (disconnect)."""
-        if self.use_windows_keyring:
+        if os.name == "nt" and self.use_windows_keyring:
             _win_delete_generic_credential(self.target_name)
         if self.storage_path.exists():
             try:

@@ -7,7 +7,12 @@ on:
 
 jobs:
   agent-python-315:
-    runs-on: windows-latest
+    name: Agent Python 3.15 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -44,6 +49,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Check code formatting
+        run: npm run format:check
 
       - name: Run TypeScript, oxlint, and ESLint checks
         run: npm run lint
