@@ -1,5 +1,3 @@
-"""Layer persistensi basis data untuk FixIt (SQLite lokal + rancangan skema Supabase PostgreSQL)."""
+"""Metadata skema basis data Supabase PostgreSQL untuk FixIt (lihat `supabase/migrations/`)."""
 
-from backend.app.models.database import DiagnosisRepository, SQLiteDiagnosisRepository
-
-__all__ = ["DiagnosisRepository", "SQLiteDiagnosisRepository"]
+__all__: list[str] = []

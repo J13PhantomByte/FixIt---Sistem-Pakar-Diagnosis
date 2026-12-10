@@ -41,9 +41,7 @@ export function DiagnosisPage({
       setSymptoms(data);
     } catch (err) {
       const message =
-        err instanceof ApiError
-          ? err.message
-          : 'Gagal mengambil daftar gejala dari backend Python.';
+        err instanceof ApiError ? err.message : 'Gagal memuat daftar gejala diagnosis.';
       setSymptomsError(message);
     } finally {
       setLoadingSymptoms(false);
@@ -139,7 +137,7 @@ export function DiagnosisPage({
     <div className="space-y-10">
       <div className="border-b border-[#263859] pb-6">
         <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
-          Modul Input Gejala · Mesin Aturan Backend
+          Modul Input Gejala · Mesin Aturan Forward Chaining
         </p>
         <h1 className="mt-2 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">
           Diagnosis Permasalahan Komputer
@@ -330,7 +328,7 @@ export function DiagnosisPage({
                 onChange={(e) => setSaveHistory(e.target.checked)}
                 className="h-4 w-4 rounded border-[#3B527E] bg-[#0A1120] accent-[#06B6D4]"
               />
-              <span>Simpan hasil ke riwayat diagnosis lokal</span>
+              <span>Simpan hasil ke riwayat diagnosis</span>
             </label>
 
             <button

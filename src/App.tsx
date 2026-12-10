@@ -2,6 +2,7 @@ import {lazy, Suspense, useCallback, useEffect, useState} from 'react';
 import {Navbar} from './components/Navbar';
 import {LandingPage} from './pages/LandingPage';
 import {ApiError, fetchCategories} from './services/api';
+import {getActiveSupabaseSession, subscribeSupabaseAuth} from './services/authService';
 import type {AppRoute, Category, CloudUser} from './types/fixit';
 
 const DiagnosisPage = lazy(() =>
@@ -29,15 +30,17 @@ function RouteLoadingFallback() {
 
 function routeFromHash(): AppRoute {
   if (typeof window === 'undefined') return 'beranda';
-  const hash = window.location.hash.replace('#', '').trim().toLowerCase();
+  const rawHash = window.location.hash.replace(/^#/, '').trim();
+  const hashRoute = rawHash.split(/[?&]/)[0]?.toLowerCase() ?? '';
   if (
-    hash === 'diagnosis' ||
-    hash === 'agent' ||
-    hash === 'alat' ||
-    hash === 'riwayat' ||
-    hash === 'beranda'
+    hashRoute === 'diagnosis' ||
+    hashRoute === 'agent' ||
+    hashRoute === 'alat' ||
+    hashRoute === 'riwayat' ||
+    hashRoute === 'reset-password' ||
+    hashRoute === 'beranda'
   ) {
-    return hash;
+    return hashRoute;
   }
   return 'beranda';
 }
@@ -51,6 +54,9 @@ export default function App() {
   const [categoriesError, setCategoriesError] = useState<string | null>(null);
   const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
   const [cloudAccessToken, setCloudAccessToken] = useState<string | null>(null);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState<boolean>(
+    () => routeFromHash() === 'reset-password',
+  );
 
   const loadCategories = useCallback(async () => {
     setCategoriesLoading(true);
@@ -60,7 +66,7 @@ export default function App() {
       setCategories(data);
     } catch (err) {
       setCategoriesError(
-        err instanceof ApiError ? err.message : 'Tidak dapat memuat kategori masalah dari server.',
+        err instanceof ApiError ? err.message : 'Tidak dapat memuat kategori masalah.',
       );
     } finally {
       setCategoriesLoading(false);
@@ -72,17 +78,64 @@ export default function App() {
   }, [loadCategories]);
 
   useEffect(() => {
+    let mounted = true;
+    void getActiveSupabaseSession().then((session) => {
+      if (!mounted) return;
+      if (session) {
+        setCloudUser(session.user);
+        setCloudAccessToken(session.accessToken);
+      } else {
+        setCloudUser(null);
+        setCloudAccessToken(null);
+      }
+    });
+
+    const unsub = subscribeSupabaseAuth((event, session) => {
+      if (!mounted) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryMode(true);
+        setRoute('agent');
+        if (window.location.hash !== '#agent') {
+          window.location.hash = 'agent';
+        }
+      }
+      if (session) {
+        setCloudUser(session.user);
+        setCloudAccessToken(session.accessToken);
+      } else {
+        setCloudUser(null);
+        setCloudAccessToken(null);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
     const onHashChange = () => {
-      setRoute(routeFromHash());
+      const next = routeFromHash();
+      if (next === 'reset-password') {
+        setPasswordRecoveryMode(true);
+        setRoute('agent');
+      } else {
+        setRoute(next);
+      }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
   const navigate = useCallback((nextRoute: AppRoute) => {
-    setRoute(nextRoute);
-    if (window.location.hash !== `#${nextRoute}`) {
-      window.location.hash = nextRoute;
+    const resolvedRoute: AppRoute = nextRoute === 'reset-password' ? 'agent' : nextRoute;
+    if (nextRoute === 'reset-password') {
+      setPasswordRecoveryMode(true);
+    }
+    setRoute(resolvedRoute);
+    if (window.location.hash !== `#${resolvedRoute}`) {
+      window.location.hash = resolvedRoute;
     }
     window.scrollTo({top: 0, behavior: 'smooth'});
   }, []);
@@ -95,13 +148,15 @@ export default function App() {
     [navigate],
   );
 
+  const effectiveRoute: AppRoute = route === 'reset-password' ? 'agent' : route;
+
   return (
     <div className="flex min-h-screen flex-col overflow-x-hidden bg-[#0A1120] text-[#F1F5F9]">
-      <Navbar currentRoute={route} onNavigate={navigate} />
+      <Navbar currentRoute={effectiveRoute} onNavigate={navigate} />
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
         <Suspense fallback={<RouteLoadingFallback />}>
-          {route === 'beranda' ? (
+          {effectiveRoute === 'beranda' ? (
             <LandingPage
               categories={categories}
               categoriesLoading={categoriesLoading}
@@ -113,7 +168,7 @@ export default function App() {
             />
           ) : null}
 
-          {route === 'diagnosis' ? (
+          {effectiveRoute === 'diagnosis' ? (
             <DiagnosisPage
               categories={categories}
               selectedCategoryId={selectedCategoryId}
@@ -122,12 +177,14 @@ export default function App() {
             />
           ) : null}
 
-          {route === 'agent' ? (
+          {effectiveRoute === 'agent' ? (
             <AgentPage
               onOpenTools={() => navigate('alat')}
               onOpenManualDiagnosis={() => handleStartDiagnosis(null)}
               cloudUser={cloudUser}
               cloudAccessToken={cloudAccessToken}
+              passwordRecoveryMode={passwordRecoveryMode}
+              onClearPasswordRecovery={() => setPasswordRecoveryMode(false)}
               onCloudAuthenticated={(user, token) => {
                 setCloudUser(user);
                 setCloudAccessToken(token);
@@ -135,13 +192,14 @@ export default function App() {
               onCloudLoggedOut={() => {
                 setCloudUser(null);
                 setCloudAccessToken(null);
+                setPasswordRecoveryMode(false);
               }}
             />
           ) : null}
 
-          {route === 'alat' ? <ToolsPage /> : null}
+          {effectiveRoute === 'alat' ? <ToolsPage /> : null}
 
-          {route === 'riwayat' ? (
+          {effectiveRoute === 'riwayat' ? (
             <HistoryPage
               onStartDiagnosis={() => handleStartDiagnosis(null)}
               onOpenTools={() => navigate('alat')}

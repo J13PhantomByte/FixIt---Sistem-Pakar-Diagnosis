@@ -1,4 +1,11 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {getSupabaseConfig, isSupabaseConfigured} from '../lib/supabase';
+import {ApiError} from '../services/api';
+import {
+  requestPasswordResetEmail,
+  updateSupabasePassword,
+  updateUserDisplayName,
+} from '../services/authService';
 import {
   createCloudPairingCode,
   disconnectCloudDevice,
@@ -19,12 +26,13 @@ import type {
   CloudUser,
   DiagnosisResponse,
 } from '../types/fixit';
-import {ApiError} from '../services/api';
 import {DiagnosisResultView} from './DiagnosisResultView';
 
 interface CloudSyncSectionProps {
   cloudUser: CloudUser | null;
   cloudAccessToken: string | null;
+  passwordRecoveryMode?: boolean;
+  onClearPasswordRecovery?: () => void;
   onAuthenticated: (user: CloudUser, accessToken: string) => void;
   onLoggedOut: () => void;
   onOpenTools: () => void;
@@ -45,16 +53,26 @@ function formatDateTime(iso: string | null | undefined): string {
 export function CloudSyncSection({
   cloudUser,
   cloudAccessToken,
+  passwordRecoveryMode = false,
+  onClearPasswordRecovery,
   onAuthenticated,
   onLoggedOut,
   onOpenTools,
 }: CloudSyncSectionProps) {
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
+  const [newRecoveryPassword, setNewRecoveryPassword] = useState('');
+  const [recoverySubmitting, setRecoverySubmitting] = useState(false);
+
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [profileNameInput, setProfileNameInput] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
 
   const [syncStatus, setSyncStatus] = useState<CloudSyncStatusResponse | null>(null);
   const [devices, setDevices] = useState<CloudDevice[]>([]);
@@ -74,10 +92,12 @@ export function CloudSyncSection({
   const [loadingDetailId, setLoadingDetailId] = useState<string | null>(null);
 
   const detailRef = useRef<HTMLDivElement | null>(null);
+  const supabaseReady = isSupabaseConfigured();
+  const supabaseUrl = getSupabaseConfig().url;
 
   const loadCloudData = useCallback(
     async (silent = false) => {
-      if (!cloudAccessToken) return;
+      if (!cloudAccessToken || !cloudUser) return;
       if (!silent) {
         setDashboardLoading(true);
       }
@@ -101,7 +121,7 @@ export function CloudSyncSection({
         setDashboardError(
           err instanceof ApiError
             ? err.message
-            : 'Gagal memuat status perangkat dan diagnosis cloud.',
+            : 'Gagal memuat status perangkat dan diagnosis dari Supabase.',
         );
       } finally {
         if (!silent) {
@@ -109,11 +129,11 @@ export function CloudSyncSection({
         }
       }
     },
-    [cloudAccessToken, onLoggedOut, selectedDeviceFilter],
+    [cloudAccessToken, cloudUser, onLoggedOut, selectedDeviceFilter],
   );
 
   useEffect(() => {
-    if (!cloudAccessToken) {
+    if (!cloudAccessToken || !cloudUser) {
       setSyncStatus(null);
       setDevices([]);
       setDiagnoses([]);
@@ -121,11 +141,12 @@ export function CloudSyncSection({
       setPairingCodeInfo(null);
       return;
     }
+    setProfileNameInput(cloudUser.display_name);
     void loadCloudData(false);
-  }, [cloudAccessToken, loadCloudData]);
+  }, [cloudAccessToken, cloudUser, loadCloudData]);
 
   useEffect(() => {
-    if (!cloudAccessToken) return;
+    if (!cloudAccessToken || !cloudUser) return;
     return subscribeCloudUpdates({
       enabled: true,
       onUpdate: () => {
@@ -134,35 +155,87 @@ export function CloudSyncSection({
       onModeChange: setRealtimeMode,
       pollIntervalMs: 5000,
     });
-  }, [cloudAccessToken, loadCloudData]);
+  }, [cloudAccessToken, cloudUser, loadCloudData]);
 
   const handleAuthSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
     setAuthLoading(true);
     try {
-      const res =
-        authMode === 'register'
-          ? await registerCloudUser({email, password, displayName})
-          : await loginCloudUser({email, password});
+      if (authMode === 'forgot') {
+        const msg = await requestPasswordResetEmail(email);
+        setAuthNotice(msg);
+        return;
+      }
+
+      if (authMode === 'register') {
+        const res = await registerCloudUser({email, password, displayName});
+        setPassword('');
+        if (res.requiresEmailConfirmation || !res.access_token) {
+          setAuthNotice(
+            res.message ??
+              'Akun berhasil didaftarkan di Supabase. Periksa email Anda untuk mengonfirmasi akun sebelum masuk.',
+          );
+          setAuthMode('login');
+          return;
+        }
+        onAuthenticated(res.user, res.access_token);
+        return;
+      }
+
+      const res = await loginCloudUser({email, password});
       setPassword('');
       onAuthenticated(res.user, res.access_token);
     } catch (err) {
       setAuthError(
-        err instanceof ApiError ? err.message : 'Autentikasi gagal. Periksa email dan kata sandi.',
+        err instanceof ApiError
+          ? err.message
+          : 'Autentikasi gagal. Periksa email dan kata sandi Anda.',
       );
     } finally {
       setAuthLoading(false);
     }
   };
 
+  const handlePasswordRecoverySubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+    setRecoverySubmitting(true);
+    try {
+      await updateSupabasePassword(newRecoveryPassword);
+      setNewRecoveryPassword('');
+      setAuthNotice('Kata sandi akun berhasil diperbarui.');
+      onClearPasswordRecovery?.();
+    } catch (err) {
+      setAuthError(err instanceof ApiError ? err.message : 'Gagal memperbarui kata sandi.');
+    } finally {
+      setRecoverySubmitting(false);
+    }
+  };
+
+  const handleSaveProfileName = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!cloudUser || !cloudAccessToken) return;
+    setSavingProfile(true);
+    setDashboardError(null);
+    try {
+      const updated = await updateUserDisplayName(cloudUser.id, profileNameInput);
+      onAuthenticated(updated, cloudAccessToken);
+      setEditingProfile(false);
+    } catch (err) {
+      setDashboardError(err instanceof ApiError ? err.message : 'Gagal memperbarui profil.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
   const handleLogout = async () => {
-    if (cloudAccessToken) {
-      try {
-        await logoutCloudUser(cloudAccessToken);
-      } catch {
-        // Bersihkan sesi lokal meskipun jaringan bermasalah
-      }
+    try {
+      await logoutCloudUser();
+    } catch {
+      // Bersihkan state meskipun jaringan bermasalah
     }
     onLoggedOut();
   };
@@ -220,10 +293,9 @@ export function CloudSyncSection({
     }
   };
 
-  const cloudOrigin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://fixit-ten-orcin.vercel.app';
+  const edgeTargetUrl = supabaseUrl || 'https://PROJECT-REF.supabase.co';
   const pairCommand = pairingCodeInfo
-    ? `FixIt-Diagnostic-Agent.exe --pair-cloud ${pairingCodeInfo.pairing_code} --cloud-url ${cloudOrigin}`
+    ? `FixIt-Diagnostic-Agent.exe --pair-cloud ${pairingCodeInfo.pairing_code} --cloud-url ${edgeTargetUrl}`
     : '';
 
   const handleCopyCommand = async () => {
@@ -236,6 +308,68 @@ export function CloudSyncSection({
     }
   };
 
+  if (passwordRecoveryMode && cloudAccessToken && cloudUser) {
+    return (
+      <section
+        aria-labelledby="recovery-heading"
+        className="rounded-xl border border-[#22D3EE]/50 bg-[#111C33] p-5 sm:p-6"
+      >
+        <h2 id="recovery-heading" className="text-lg font-bold text-[#F8FAFC]">
+          Atur Ulang Kata Sandi Akun FixIt
+        </h2>
+        <p className="mt-1 text-xs text-[#CBD5E1]">
+          Masukkan kata sandi baru untuk akun{' '}
+          <strong className="text-[#22D3EE]">{cloudUser.email}</strong>.
+        </p>
+
+        <form onSubmit={handlePasswordRecoverySubmit} className="mt-4 max-w-md space-y-3">
+          <div>
+            <label
+              htmlFor="recovery-password-input"
+              className="block text-xs font-medium text-[#CBD5E1]"
+            >
+              Kata Sandi Baru (minimal 8 karakter)
+            </label>
+            <input
+              id="recovery-password-input"
+              type="password"
+              required
+              minLength={8}
+              value={newRecoveryPassword}
+              onChange={(e) => setNewRecoveryPassword(e.target.value)}
+              placeholder="••••••••"
+              className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#0A1120] px-3 text-sm text-[#F8FAFC]"
+            />
+          </div>
+          {authError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-[#FB7185]/50 bg-[#0A1120] px-3 py-2 text-xs text-[#FB7185]"
+            >
+              {authError}
+            </div>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="submit"
+              disabled={recoverySubmitting}
+              className="inline-flex min-h-[42px] items-center rounded-lg bg-[#06B6D4] px-4 text-xs font-semibold text-[#04121E] hover:bg-[#22D3EE] disabled:opacity-50"
+            >
+              {recoverySubmitting ? 'Menyimpan...' : 'Simpan Kata Sandi Baru'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onClearPasswordRecovery?.()}
+              className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#0A1120] px-4 text-xs text-[#CBD5E1]"
+            >
+              Batal
+            </button>
+          </div>
+        </form>
+      </section>
+    );
+  }
+
   if (!cloudUser || !cloudAccessToken) {
     return (
       <section
@@ -245,33 +379,42 @@ export function CloudSyncSection({
         <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
           <div className="space-y-3 lg:col-span-6">
             <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
-              Diagnosis Lokal + Sinkronisasi Cloud HTTPS
+              Supabase Auth · Sinkronisasi HTTPS & Realtime
             </p>
             <h2 id="cloud-sync-auth-heading" className="text-xl font-bold text-[#F8FAFC]">
               Dashboard Perangkat & Riwayat Cloud FixIt
             </h2>
             <p className="text-sm leading-relaxed text-[#CBD5E1]">
-              Masuk ke akun FixIt untuk menghubungkan aplikasi desktop{' '}
+              Masuk dengan akun Supabase FixIt untuk menghubungkan aplikasi desktop{' '}
               <code className="font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>{' '}
-              melalui kode pairing cloud. Agent menjalankan mesin Forward Chaining secara lokal
-              (tetap bekerja saat offline) lalu mengirim hasil diagnosis ke akun Anda melalui HTTPS
-              tanpa bergantung pada akses browser ke{' '}
-              <code className="font-mono-tabular">127.0.0.1:47200</code>.
+              melalui kode pairing sekali pakai. Agent menjalankan mesin Forward Chaining secara
+              lokal (tetap bekerja saat offline) lalu menyinkronkan hasilnya langsung ke Supabase
+              Edge Functions & PostgreSQL.
             </p>
             <ul className="space-y-1.5 text-xs text-[#94A3B8]">
-              <li>• Kredensial perangkat disimpan terpisah & tidak dibagikan antar akun.</li>
+              <li>• Data diproteksi Row Level Security (RLS) per akun pengguna.</li>
               <li>• Diagnosis yang dijalankan saat offline otomatis tersinkron saat terhubung.</li>
-              <li>• Pembaruan hasil tampil otomatis di dashboard tanpa unggah file manual.</li>
+              <li>• Pembaruan hasil tampil otomatis via Supabase Realtime.</li>
             </ul>
+            {!supabaseReady ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-[#FBBF24]/50 bg-[#0A1120] p-3 text-xs text-[#FBBF24]"
+              >
+                Environment <code>VITE_SUPABASE_URL</code> dan{' '}
+                <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> belum diatur pada deployment ini.
+              </div>
+            ) : null}
           </div>
 
           <div className="rounded-xl border border-[#263859] bg-[#0A1120] p-5 lg:col-span-6">
-            <div className="flex gap-2 border-b border-[#263859] pb-3">
+            <div className="flex flex-wrap gap-2 border-b border-[#263859] pb-3">
               <button
                 type="button"
                 onClick={() => {
                   setAuthMode('login');
                   setAuthError(null);
+                  setAuthNotice(null);
                 }}
                 className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold transition-colors ${
                   authMode === 'login'
@@ -286,6 +429,7 @@ export function CloudSyncSection({
                 onClick={() => {
                   setAuthMode('register');
                   setAuthError(null);
+                  setAuthNotice(null);
                 }}
                 className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold transition-colors ${
                   authMode === 'register'
@@ -294,6 +438,21 @@ export function CloudSyncSection({
                 }`}
               >
                 Daftar Akun Baru
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('forgot');
+                  setAuthError(null);
+                  setAuthNotice(null);
+                }}
+                className={`min-h-[38px] rounded-lg px-3 text-xs font-medium transition-colors ${
+                  authMode === 'forgot'
+                    ? 'bg-[#182642] text-[#22D3EE] border border-[#22D3EE]'
+                    : 'border border-[#263859] bg-[#111C33] text-[#94A3B8] hover:text-[#F8FAFC]'
+                }`}
+              >
+                Lupa Kata Sandi
               </button>
             </div>
 
@@ -335,24 +494,35 @@ export function CloudSyncSection({
                 />
               </div>
 
-              <div>
-                <label
-                  htmlFor="cloud-password-input"
-                  className="block text-xs font-medium text-[#CBD5E1]"
+              {authMode !== 'forgot' ? (
+                <div>
+                  <label
+                    htmlFor="cloud-password-input"
+                    className="block text-xs font-medium text-[#CBD5E1]"
+                  >
+                    Kata Sandi {authMode === 'register' ? '(minimal 8 karakter)' : ''}
+                  </label>
+                  <input
+                    id="cloud-password-input"
+                    type="password"
+                    required
+                    minLength={authMode === 'register' ? 8 : 1}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
+                  />
+                </div>
+              ) : null}
+
+              {authNotice ? (
+                <div
+                  role="status"
+                  className="rounded-lg border border-[#14B8A6]/50 bg-[#111C33] px-3.5 py-2.5 text-xs text-[#34D399]"
                 >
-                  Kata Sandi {authMode === 'register' ? '(minimal 8 karakter)' : ''}
-                </label>
-                <input
-                  id="cloud-password-input"
-                  type="password"
-                  required
-                  minLength={authMode === 'register' ? 8 : 1}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
-                />
-              </div>
+                  {authNotice}
+                </div>
+              ) : null}
 
               {authError ? (
                 <div
@@ -365,14 +535,16 @@ export function CloudSyncSection({
 
               <button
                 type="submit"
-                disabled={authLoading}
+                disabled={authLoading || !supabaseReady}
                 className="inline-flex min-h-[44px] w-full items-center justify-center rounded-lg bg-[#06B6D4] px-4 py-2 text-sm font-semibold text-[#04121E] transition-colors hover:bg-[#22D3EE] disabled:opacity-50"
               >
                 {authLoading
                   ? 'Memproses...'
                   : authMode === 'register'
-                    ? 'Buat Akun & Buka Dashboard Cloud'
-                    : 'Masuk ke Dashboard Cloud'}
+                    ? 'Buat Akun Supabase & Buka Dashboard'
+                    : authMode === 'forgot'
+                      ? 'Kirim Tautan Reset Kata Sandi'
+                      : 'Masuk ke Dashboard Cloud'}
               </button>
             </form>
           </div>
@@ -410,19 +582,18 @@ export function CloudSyncSection({
 
   return (
     <section aria-labelledby="cloud-hub-heading" className="space-y-6">
-      {/* Top Account & Sync Summary Bar */}
       <div className="rounded-xl border border-[#14B8A6]/40 bg-[#111C33] p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#263859] pb-4">
           <div>
             <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs text-[#94A3B8]">
-              <span className="font-semibold text-[#34D399]">Akun Cloud Aktif</span>
+              <span className="font-semibold text-[#34D399]">Akun Supabase Aktif</span>
               <span aria-hidden="true">·</span>
               <span className="text-[#E2E8F0]">{cloudUser.display_name}</span>
               <span aria-hidden="true">({cloudUser.email})</span>
               <span aria-hidden="true">·</span>
               <span className="text-[#22D3EE]">
                 {realtimeMode === 'supabase_realtime'
-                  ? 'Realtime WebSocket Aktif'
+                  ? 'Supabase Realtime Aktif'
                   : 'Pembaruan Otomatis (5d)'}
               </span>
             </div>
@@ -432,6 +603,13 @@ export function CloudSyncSection({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingProfile((prev) => !prev)}
+              className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#22D3EE]"
+            >
+              {editingProfile ? 'Tutup Profil' : 'Ubah Profil'}
+            </button>
             <button
               type="button"
               disabled={dashboardLoading}
@@ -450,7 +628,44 @@ export function CloudSyncSection({
           </div>
         </div>
 
-        {/* Metrics Summary */}
+        {editingProfile ? (
+          <form
+            onSubmit={handleSaveProfileName}
+            className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-[#263859] bg-[#0A1120] p-4"
+          >
+            <div className="min-w-[220px] flex-1">
+              <label htmlFor="profile-display-name" className="block text-xs text-[#CBD5E1]">
+                Nama Tampilan Profil
+              </label>
+              <input
+                id="profile-display-name"
+                type="text"
+                required
+                maxLength={100}
+                value={profileNameInput}
+                onChange={(e) => setProfileNameInput(e.target.value)}
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-xs text-[#F8FAFC]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingProfile}
+              className="inline-flex min-h-[40px] items-center rounded-lg bg-[#06B6D4] px-4 text-xs font-semibold text-[#04121E] hover:bg-[#22D3EE] disabled:opacity-50"
+            >
+              {savingProfile ? 'Menyimpan...' : 'Simpan Nama'}
+            </button>
+          </form>
+        ) : null}
+
+        {authNotice ? (
+          <div
+            role="status"
+            className="mt-4 rounded-lg border border-[#14B8A6]/50 bg-[#0A1120] px-4 py-3 text-xs text-[#34D399]"
+          >
+            {authNotice}
+          </div>
+        ) : null}
+
         <dl className="mt-4 grid gap-4 sm:grid-cols-3">
           <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-3.5">
             <dt className="text-xs text-[#94A3B8]">Perangkat Aktif</dt>
@@ -462,7 +677,7 @@ export function CloudSyncSection({
             </dd>
           </div>
           <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-3.5">
-            <dt className="text-xs text-[#94A3B8]">Diagnosis Tersinkronisasi</dt>
+            <dt className="text-xs text-[#94A3B8]">Diagnosis Tersimpan</dt>
             <dd className="mt-1 font-mono-tabular text-xl font-bold text-[#22D3EE]">
               {syncStatus?.total_synced_diagnoses ?? 0}
             </dd>
@@ -484,14 +699,13 @@ export function CloudSyncSection({
           </div>
         ) : null}
 
-        {/* Pair New Windows Agent */}
         <div className="mt-5 rounded-lg border border-[#263859] bg-[#0A1120] p-4">
           <h3 className="text-sm font-bold text-[#F8FAFC]">
             Pasangkan Perangkat Baru (Windows .exe Agent)
           </h3>
           <p className="mt-1 text-xs text-[#94A3B8]">
             Buat kode pairing sekali pakai (berlaku 10 menit), lalu jalankan perintah di PC Windows
-            Anda untuk menyambungkan Agent ke akun ini secara permanen.
+            Anda untuk menyambungkan Agent ke akun Supabase ini.
           </p>
 
           <div className="mt-3 flex flex-wrap items-end gap-3">
@@ -547,7 +761,6 @@ export function CloudSyncSection({
           ) : null}
         </div>
 
-        {/* Connected Devices List */}
         <div className="mt-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-[#F8FAFC]">
@@ -625,7 +838,6 @@ export function CloudSyncSection({
           )}
         </div>
 
-        {/* Synced Cloud Diagnoses List */}
         <div className="mt-6 space-y-3 border-t border-[#263859] pt-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-sm font-bold text-[#F8FAFC]">
@@ -694,7 +906,6 @@ export function CloudSyncSection({
         </div>
       </div>
 
-      {/* Selected Cloud Diagnosis Full Detail */}
       {detailAsDiagnosisResponse && selectedDetail ? (
         <div ref={detailRef} className="scroll-mt-20 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#263859] bg-[#111C33] px-5 py-3.5">

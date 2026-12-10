@@ -1,14 +1,16 @@
-"""Klien Sinkronisasi Cloud HTTPS untuk FixIt Diagnostic Agent.
+"""Klien Sinkronisasi Cloud HTTPS untuk FixIt Diagnostic Agent (Supabase Edge Functions).
 
-Mengirim hasil diagnosis yang sudah dijalankan secara lokal ke Backend Cloud FixIt
+Mengirim hasil diagnosis yang sudah dijalankan secara lokal ke Supabase Edge Functions
 menggunakan HTTPS + Bearer device token + X-Idempotency-Key.
-Tidak bergantung pada CORS browser maupun koneksi localhost dari website.
+Tidak bergantung pada CORS browser maupun koneksi localhost dari website, dan tidak
+pernah menyimpan atau membawa SUPABASE_SERVICE_ROLE_KEY di dalam Agent/.exe.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import ssl
 import threading
 from typing import Any, Callable
@@ -20,13 +22,25 @@ from agent.credentials import AgentCredentialStore
 from agent.local_store import LocalDiagnosisStore
 from agent.version import AGENT_VERSION
 
-DEFAULT_CLOUD_API_URL = "https://fixit-ten-orcin.vercel.app"
+DEFAULT_WEB_DASHBOARD_URL = "https://fixit-ten-orcin.vercel.app"
+DEFAULT_CLOUD_API_URL = (
+    os.getenv("FIXIT_SUPABASE_URL")
+    or os.getenv("FIXIT_EDGE_FUNCTIONS_URL")
+    or os.getenv("FIXIT_CLOUD_API_URL")
+    or ""
+).strip()
+
 _logger = logging.getLogger("fixit.agent.sync")
 
 
 def validate_cloud_base_url(raw_url: str) -> str:
     """Memastikan URL backend cloud menggunakan HTTPS (atau loopback lokal untuk dev/test)."""
-    cleaned = raw_url.strip().rstrip("/")
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError(
+            "URL Supabase Cloud belum diisi. Gunakan --cloud-url https://<PROJECT-REF>.supabase.co "
+            "atau atur variabel lingkungan FIXIT_SUPABASE_URL."
+        )
     parsed = urlparse(cleaned)
     host = (parsed.hostname or "").lower()
     is_loopback = host in {"127.0.0.1", "localhost", "::1"}
@@ -37,6 +51,30 @@ def validate_cloud_base_url(raw_url: str) -> str:
     raise ValueError(
         "URL backend cloud harus menggunakan HTTPS (HTTP hanya diizinkan untuk localhost/127.0.0.1 saat pengembangan)."
     )
+
+
+def normalize_edge_functions_base_url(raw_url: str) -> str:
+    """Menormalisasi URL project Supabase menjadi base URL Edge Functions `/functions/v1`."""
+    cleaned = validate_cloud_base_url(raw_url)
+    parsed = urlparse(cleaned)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/functions/v1"):
+        return cleaned
+    if not path:
+        return f"{cleaned}/functions/v1"
+    return f"{parsed.scheme}://{parsed.netloc}{path}/functions/v1"
+
+
+def _optional_publishable_headers() -> dict[str, str]:
+    """Menambahkan header public `apikey` opsional bila dikonfigurasi (bukan service_role key)."""
+    key = (
+        os.getenv("FIXIT_SUPABASE_PUBLISHABLE_KEY")
+        or os.getenv("FIXIT_SUPABASE_ANON_KEY")
+        or ""
+    ).strip()
+    if not key:
+        return {}
+    return {"apikey": key}
 
 
 def _default_http_transport(
@@ -64,11 +102,14 @@ def _default_http_transport(
         return int(exc.code), parsed_err if isinstance(parsed_err, dict) else {"detail": str(parsed_err)}
 
 
-TransportFn = Callable[[str, str, dict[str, str], dict[str, Any] | None, float], tuple[int, dict[str, Any]]]
+TransportFn = Callable[
+    [str, str, dict[str, str], dict[str, Any] | None, float],
+    tuple[int, dict[str, Any]],
+]
 
 
 class CloudSyncClient:
-    """Mengelola pairing device ke akun cloud serta upload idempotent diagnosis lokal."""
+    """Mengelola pairing device ke Supabase Edge Functions serta upload idempotent diagnosis lokal."""
 
     def __init__(
         self,
@@ -95,8 +136,8 @@ class CloudSyncClient:
         cloud_api_url: str = DEFAULT_CLOUD_API_URL,
         device_name: str | None = None,
     ) -> dict[str, Any]:
-        """Menukarkan kode pairing dari website menjadi device_id + device_token cloud."""
-        clean_url = validate_cloud_base_url(cloud_api_url)
+        """Menukarkan kode pairing dari website menjadi device_id + device_token via Supabase `device-pair`."""
+        edge_base = normalize_edge_functions_base_url(cloud_api_url)
         clean_code = pairing_code.strip().upper()
         if not clean_code:
             raise ValueError("Kode pairing tidak boleh kosong.")
@@ -106,21 +147,32 @@ class CloudSyncClient:
             "device_name": device_name or device_info.get("hostname") or "FixIt Windows PC",
             "os_family": device_info.get("os_family", "windows"),
             "os_name": device_info.get("os_name", "Windows"),
+            "operating_system": device_info.get("os_name", "Windows"),
             "os_version": device_info.get("os_version", ""),
             "architecture": device_info.get("architecture", "AMD64"),
             "hostname": device_info.get("hostname", "unknown-host"),
             "agent_version": AGENT_VERSION,
         }
 
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **_optional_publishable_headers(),
+        }
+
         status_code, resp_body = self._transport(
-            f"{clean_url}/api/v1/auth/device/pair",
+            f"{edge_base}/device-pair",
             "POST",
-            {"Content-Type": "application/json", "Accept": "application/json"},
+            headers,
             payload,
             self.timeout_seconds,
         )
         if status_code not in {200, 201}:
-            detail = str(resp_body.get("detail") or f"Pairing cloud gagal (HTTP {status_code}).")
+            detail = str(
+                resp_body.get("detail")
+                or resp_body.get("message")
+                or f"Pairing cloud gagal (HTTP {status_code})."
+            )
             raise RuntimeError(detail)
 
         device_id = str(resp_body.get("device_id") or "")
@@ -132,7 +184,7 @@ class CloudSyncClient:
             {
                 "device_id": device_id,
                 "device_token": device_token,
-                "cloud_api_url": clean_url,
+                "cloud_api_url": edge_base,
                 "device_name": resp_body.get("device_name") or payload["device_name"],
                 "user_email": resp_body.get("user_email") or "",
                 "paired_at": resp_body.get("paired_at") or "",
@@ -142,26 +194,100 @@ class CloudSyncClient:
             "paired": True,
             "device_id": device_id,
             "device_name": resp_body.get("device_name") or payload["device_name"],
-            "cloud_api_url": clean_url,
+            "cloud_api_url": edge_base,
             "credential_backend": backend_used,
             "user_email": resp_body.get("user_email"),
         }
 
+    def register_device_metadata(self, device_info: dict[str, Any]) -> bool:
+        """Memperbarui metadata perangkat & heartbeat last_seen_at melalui Edge Function `device-register`."""
+        creds = self.get_paired_credentials()
+        if not creds:
+            return False
+
+        try:
+            edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
+        except ValueError:
+            return False
+
+        payload = {
+            "device_id": creds["device_id"],
+            "device_name": creds.get("device_name") or device_info.get("hostname") or "FixIt Windows PC",
+            "os_family": device_info.get("os_family", "windows"),
+            "operating_system": device_info.get("os_name", "Windows"),
+            "os_version": device_info.get("os_version", ""),
+            "architecture": device_info.get("architecture", "AMD64"),
+            "hostname": device_info.get("hostname", "unknown-host"),
+            "agent_version": AGENT_VERSION,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {creds['device_token']}",
+            **_optional_publishable_headers(),
+        }
+
+        try:
+            status_code, _ = self._transport(
+                f"{edge_base}/device-register",
+                "POST",
+                headers,
+                payload,
+                self.timeout_seconds,
+            )
+            return status_code in {200, 201}
+        except Exception:
+            return False
+
+    def get_remote_status(self) -> dict[str, Any] | None:
+        """Memeriksa status perangkat & total diagnosis tersinkron melalui Edge Function `device-status`."""
+        creds = self.get_paired_credentials()
+        if not creds:
+            return None
+
+        try:
+            edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
+        except ValueError:
+            return None
+
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {creds['device_token']}",
+            **_optional_publishable_headers(),
+        }
+        try:
+            status_code, body = self._transport(
+                f"{edge_base}/device-status",
+                "GET",
+                headers,
+                None,
+                self.timeout_seconds,
+            )
+            if status_code == 200 and isinstance(body, dict):
+                return body
+            if status_code in {401, 403}:
+                return {"revoked": True, "detail": body.get("detail") or "Token perangkat dicabut."}
+            return None
+        except Exception:
+            return None
+
     def disconnect_cloud(self) -> dict[str, Any]:
-        """Memutus perangkat dari cloud dan menghapus kredensial tersimpan."""
+        """Memutus perangkat dari Supabase via `device-disconnect` dan menghapus kredensial tersimpan."""
         creds = self.get_paired_credentials()
         if not creds:
             return {"disconnected": True, "remote_revoked": False}
 
         remote_revoked = False
         try:
-            url = validate_cloud_base_url(creds["cloud_api_url"])
+            edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
             status_code, _ = self._transport(
-                f"{url}/api/v1/devices/disconnect",
+                f"{edge_base}/device-disconnect",
                 "POST",
                 {
                     "Content-Type": "application/json",
+                    "Accept": "application/json",
                     "Authorization": f"Bearer {creds['device_token']}",
+                    **_optional_publishable_headers(),
                 },
                 {"device_id": creds["device_id"]},
                 self.timeout_seconds,
@@ -174,7 +300,7 @@ class CloudSyncClient:
         return {"disconnected": True, "remote_revoked": remote_revoked}
 
     def sync_record(self, record: dict[str, Any]) -> tuple[bool, str | None]:
-        """Mengirim satu diagnosis lokal ke cloud secara idempotent."""
+        """Mengirim satu diagnosis lokal ke Supabase Edge Function `diagnosis-sync` secara idempotent."""
         creds = self.get_paired_credentials()
         if not creds:
             err = "Perangkat belum dipairing ke akun cloud FixIt."
@@ -182,7 +308,7 @@ class CloudSyncClient:
             return False, err
 
         try:
-            base_url = validate_cloud_base_url(creds["cloud_api_url"])
+            edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
         except ValueError as exc:
             self.store.mark_failed(record["diagnosis_id"], str(exc))
             return False, str(exc)
@@ -196,11 +322,12 @@ class CloudSyncClient:
             "Accept": "application/json",
             "Authorization": f"Bearer {creds['device_token']}",
             "X-Idempotency-Key": str(record["idempotency_key"]),
+            **_optional_publishable_headers(),
         }
 
         try:
             status_code, body = self._transport(
-                f"{base_url}/api/v1/diagnoses",
+                f"{edge_base}/diagnosis-sync",
                 "POST",
                 headers,
                 payload,
@@ -222,13 +349,17 @@ class CloudSyncClient:
                 or "Token perangkat ditolak atau telah dicabut. Lakukan pairing ulang."
             )
         else:
-            err_msg = str(body.get("detail") or f"Server cloud mengembalikan HTTP {status_code}.")
+            err_msg = str(
+                body.get("detail")
+                or body.get("message")
+                or f"Server cloud mengembalikan HTTP {status_code}."
+            )
 
         self.store.mark_failed(record["diagnosis_id"], err_msg)
         return False, err_msg
 
     def flush_pending(self, limit: int = 10, force_retry_failed: bool = False) -> dict[str, Any]:
-        """Mengirim antrean diagnosis tertunda ke cloud backend."""
+        """Mengirim antrean diagnosis tertunda ke Supabase Edge Function backend."""
         if not self.is_cloud_paired():
             summary = self.store.get_sync_summary()
             return {

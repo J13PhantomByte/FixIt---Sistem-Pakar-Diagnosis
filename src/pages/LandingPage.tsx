@@ -28,7 +28,7 @@ const WORKFLOW_STEPS = [
     number: '03',
     title: 'Evaluasi Aturan Forward Chaining',
     detail:
-      'Mesin pakar Python mencocokkan fakta gejala dengan basis pengetahuan aturan IF-THEN secara deterministik.',
+      'Mesin pakar mencocokkan fakta gejala dengan basis pengetahuan aturan IF-THEN secara deterministik.',
   },
   {
     number: '04',
@@ -61,7 +61,7 @@ export function LandingPage({
           <p className="mt-4 max-w-xl text-base leading-relaxed text-[#CBD5E1]">
             FixIt membantu Anda melacak penyebab gangguan laptop maupun PC berdasarkan gejala nyata
             atau pembacaan perangkat keras langsung melalui FixIt Diagnostic Agent. Seluruh
-            kesimpulan diturunkan oleh mesin aturan IF-THEN di backend Python.
+            kesimpulan diturunkan oleh mesin aturan IF-THEN (Forward Chaining) secara transparan.
           </p>
 
           <div className="mt-8 flex flex-wrap items-center gap-3">

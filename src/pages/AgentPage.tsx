@@ -28,6 +28,8 @@ interface AgentPageProps {
   onOpenManualDiagnosis?: () => void;
   cloudUser?: CloudUser | null;
   cloudAccessToken?: string | null;
+  passwordRecoveryMode?: boolean;
+  onClearPasswordRecovery?: () => void;
   onCloudAuthenticated?: (user: CloudUser, accessToken: string) => void;
   onCloudLoggedOut?: () => void;
 }
@@ -129,6 +131,8 @@ export function AgentPage({
   onOpenManualDiagnosis,
   cloudUser = null,
   cloudAccessToken = null,
+  passwordRecoveryMode = false,
+  onClearPasswordRecovery,
   onCloudAuthenticated,
   onCloudLoggedOut,
 }: AgentPageProps) {
@@ -391,7 +395,7 @@ export function AgentPage({
     try {
       const scanData = await triggerAgentScan(sessionToken);
       setTelemetry(scanData.snapshot);
-      setScanProgressMsg('2/3 Mengirim telemetri ke backend FastAPI dan memetakan fakta gejala...');
+      setScanProgressMsg('2/3 Memetakan telemetri ke fakta gejala Forward Chaining...');
 
       const diagnosis = await diagnoseTelemetry({
         consentGranted: true,
@@ -421,7 +425,7 @@ export function AgentPage({
         setScanError(err.message);
       } else {
         setLifecycle('scan_failed');
-        setScanError('Pemindaian gagal diproses. Periksa koneksi ke Agent dan backend FixIt.');
+        setScanError('Pemindaian gagal diproses. Periksa koneksi ke Agent lokal.');
       }
     }
   };
@@ -462,6 +466,8 @@ export function AgentPage({
         <CloudSyncSection
           cloudUser={cloudUser}
           cloudAccessToken={cloudAccessToken}
+          passwordRecoveryMode={passwordRecoveryMode}
+          onClearPasswordRecovery={onClearPasswordRecovery}
           onAuthenticated={onCloudAuthenticated}
           onLoggedOut={onCloudLoggedOut}
           onOpenTools={onOpenTools}
@@ -681,7 +687,7 @@ export function AgentPage({
                   onChange={(e) => setSaveHistory(e.target.checked)}
                   className="h-4 w-4 rounded border-[#3B527E] bg-[#0A1120] accent-[#06B6D4]"
                 />
-                <span>Simpan hasil pemindaian ke riwayat diagnosis SQLite</span>
+                <span>Simpan hasil pemindaian ke riwayat diagnosis</span>
               </label>
             </div>
 

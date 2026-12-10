@@ -1,3 +1,5 @@
+import type {SupabaseClient} from '@supabase/supabase-js';
+import {getEdgeFunctionsBaseUrl, getSupabaseClient, getSupabaseConfig} from '../lib/supabase';
 import type {
   CloudAuthResponse,
   CloudDevice,
@@ -6,36 +8,81 @@ import type {
   CloudPairingCodeResponse,
   CloudSyncStatusResponse,
   CloudUser,
+  DiagnosisResponse,
+  EvidenceItem,
+  HardwareSnapshot,
+  MatchedRule,
+  SymptomRef,
 } from '../types/fixit';
 import {ApiError} from './api';
+import {
+  getActiveSupabaseSession,
+  signInWithSupabase,
+  signOutFromSupabase,
+  signUpWithSupabase,
+} from './authService';
 
-const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
+function requireClient(clientOverride?: SupabaseClient | null): SupabaseClient {
+  const client = clientOverride ?? getSupabaseClient();
+  if (!client) {
+    throw new ApiError(
+      'Konfigurasi Supabase belum diisi. Lengkapi VITE_SUPABASE_URL dan VITE_SUPABASE_PUBLISHABLE_KEY.',
+      503,
+    );
+  }
+  return client;
+}
 
-async function requestCloudJson<T>(
-  path: string,
+async function resolveBearerToken(
+  providedToken: string | null | undefined,
+  client: SupabaseClient,
+): Promise<string> {
+  if (providedToken && providedToken.trim()) {
+    return providedToken.trim();
+  }
+  const {data} = await client.auth.getSession();
+  const tok = data.session?.access_token;
+  if (!tok) {
+    throw new ApiError('Sesi login Supabase tidak ditemukan atau telah berakhir.', 401);
+  }
+  return tok;
+}
+
+async function callEdgeFunction<T>(
+  functionName: string,
   options: {
     method?: 'GET' | 'POST';
     token?: string | null;
     body?: unknown;
+    client?: SupabaseClient | null;
   } = {},
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
+  const cfg = getSupabaseConfig();
+  const baseUrl = getEdgeFunctionsBaseUrl(cfg.url);
+  if (!baseUrl || !cfg.publishableKey) {
+    throw new ApiError(
+      'Endpoint Supabase Edge Functions belum dikonfigurasi pada environment frontend.',
+      503,
+    );
   }
+
+  const client = requireClient(options.client);
+  const bearer = await resolveBearerToken(options.token, client);
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
-      method: options.method ?? 'GET',
-      headers,
+    response = await fetch(`${baseUrl}/${functionName}`, {
+      method: options.method ?? 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: cfg.publishableKey,
+        Authorization: `Bearer ${bearer}`,
+      },
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
   } catch {
     throw new ApiError(
-      'Tidak dapat menghubungi server cloud FixIt. Periksa koneksi internet Anda.',
+      'Tidak dapat menghubungi Supabase Edge Functions. Periksa koneksi internet Anda.',
       0,
     );
   }
@@ -54,115 +101,559 @@ async function requestCloudJson<T>(
       'detail' in data &&
       typeof (data as {detail: unknown}).detail === 'string'
         ? (data as {detail: string}).detail
-        : `Permintaan gagal dengan kode HTTP ${response.status}.`;
+        : `Permintaan Edge Function gagal dengan kode HTTP ${response.status}.`;
     throw new ApiError(detail, response.status);
   }
 
   return data as T;
 }
 
-export function registerCloudUser(params: {
+export async function registerCloudUser(params: {
   email: string;
   password: string;
   displayName: string;
-}): Promise<CloudAuthResponse> {
-  return requestCloudJson<CloudAuthResponse>('/v1/auth/register', {
-    method: 'POST',
-    body: {
+}): Promise<CloudAuthResponse & {requiresEmailConfirmation?: boolean; message?: string}> {
+  const res = await signUpWithSupabase(params);
+  return {
+    user: res.user ?? {
+      id: '',
       email: params.email.trim(),
-      password: params.password,
       display_name: params.displayName.trim(),
+      role: 'authenticated',
+      created_at: new Date().toISOString(),
     },
-  });
+    access_token: res.access_token ?? '',
+    expires_at: res.expires_at ?? '',
+    requiresEmailConfirmation: res.requiresEmailConfirmation,
+    message: res.message,
+  };
 }
 
-export function loginCloudUser(params: {
+export async function loginCloudUser(params: {
   email: string;
   password: string;
 }): Promise<CloudAuthResponse> {
-  return requestCloudJson<CloudAuthResponse>('/v1/auth/login', {
-    method: 'POST',
-    body: {
-      email: params.email.trim(),
-      password: params.password,
-    },
-  });
+  const res = await signInWithSupabase(params);
+  if (!res.user || !res.access_token) {
+    throw new ApiError('Masuk akun gagal: sesi tidak valid.', 401);
+  }
+  return {
+    user: res.user,
+    access_token: res.access_token,
+    expires_at: res.expires_at ?? '',
+  };
 }
 
-export function logoutCloudUser(accessToken: string): Promise<{logged_out: boolean}> {
-  return requestCloudJson<{logged_out: boolean}>('/v1/auth/logout', {
-    method: 'POST',
-    token: accessToken,
-    body: {},
-  });
+export async function logoutCloudUser(): Promise<{logged_out: boolean}> {
+  await signOutFromSupabase();
+  return {logged_out: true};
 }
 
-export async function fetchCurrentCloudUser(accessToken: string): Promise<CloudUser> {
-  const res = await requestCloudJson<{user: CloudUser}>('/v1/auth/me', {
-    token: accessToken,
-  });
-  return res.user;
+export async function fetchCurrentCloudUser(): Promise<CloudUser> {
+  const active = await getActiveSupabaseSession();
+  if (!active) {
+    throw new ApiError('Belum masuk ke akun Supabase.', 401);
+  }
+  return active.user;
 }
 
 export function createCloudPairingCode(
   accessToken: string,
   deviceLabel?: string,
+  clientOverride?: SupabaseClient | null,
 ): Promise<CloudPairingCodeResponse> {
-  return requestCloudJson<CloudPairingCodeResponse>('/v1/devices/pairing-code', {
+  return callEdgeFunction<CloudPairingCodeResponse>('device-pair', {
     method: 'POST',
     token: accessToken,
-    body: {device_label: deviceLabel?.trim() || null},
+    body: {
+      action: 'create_code',
+      device_label: deviceLabel?.trim() || null,
+    },
+    client: clientOverride,
   });
-}
-
-export async function fetchCloudDevices(accessToken: string): Promise<CloudDevice[]> {
-  const res = await requestCloudJson<{devices: CloudDevice[]}>('/v1/devices', {
-    token: accessToken,
-  });
-  return res.devices;
 }
 
 export function disconnectCloudDevice(
   accessToken: string,
   deviceId: string,
+  clientOverride?: SupabaseClient | null,
 ): Promise<{disconnected: boolean; device_id: string}> {
-  return requestCloudJson<{disconnected: boolean; device_id: string}>('/v1/devices/disconnect', {
+  return callEdgeFunction<{disconnected: boolean; device_id: string}>('device-disconnect', {
     method: 'POST',
     token: accessToken,
     body: {device_id: deviceId},
+    client: clientOverride,
   });
 }
 
-export function fetchCloudSyncStatus(accessToken: string): Promise<CloudSyncStatusResponse> {
-  return requestCloudJson<CloudSyncStatusResponse>('/v1/sync/status', {
-    token: accessToken,
-  });
+interface RawDeviceRow {
+  id: string;
+  user_id: string;
+  device_name: string;
+  operating_system: string;
+  os_family: string;
+  os_version: string;
+  architecture: string;
+  hostname: string;
+  agent_version: string;
+  device_status: string;
+  last_seen_at: string;
+  last_sync_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+function mapDeviceRow(row: RawDeviceRow, diagCountMap?: Map<string, number>): CloudDevice {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    device_name: row.device_name,
+    os_family: row.os_family,
+    os_name: row.operating_system,
+    os_version: row.os_version,
+    architecture: row.architecture,
+    hostname: row.hostname,
+    agent_version: row.agent_version,
+    status: row.device_status,
+    paired_at: row.created_at,
+    last_seen_at: row.last_seen_at,
+    last_sync_at: row.last_sync_at,
+    revoked_at: row.revoked_at,
+    diagnoses_count: diagCountMap?.get(row.id) ?? 0,
+  };
+}
+
+export async function fetchCloudDevices(
+  _accessToken?: string,
+  clientOverride?: SupabaseClient | null,
+): Promise<CloudDevice[]> {
+  const client = requireClient(clientOverride);
+  const [{data: devices, error: devErr}, {data: diagDeviceIds}] = await Promise.all([
+    client
+      .from('devices')
+      .select(
+        'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, agent_version, device_status, last_seen_at, last_sync_at, revoked_at, created_at',
+      )
+      .order('created_at', {ascending: false}),
+    client.from('diagnoses').select('device_id').not('device_id', 'is', null),
+  ]);
+
+  if (devErr) {
+    throw new ApiError('Gagal memuat daftar perangkat dari Supabase.', 400);
+  }
+
+  const counts = new Map<string, number>();
+  for (const row of diagDeviceIds ?? []) {
+    const devId = (row as {device_id?: string | null}).device_id;
+    if (devId) {
+      counts.set(devId, (counts.get(devId) ?? 0) + 1);
+    }
+  }
+
+  return (devices as RawDeviceRow[]).map((row) => mapDeviceRow(row, counts));
+}
+
+export async function fetchCloudSyncStatus(
+  accessToken?: string,
+  clientOverride?: SupabaseClient | null,
+): Promise<CloudSyncStatusResponse> {
+  const client = requireClient(clientOverride);
+  const [devices, countRes] = await Promise.all([
+    fetchCloudDevices(accessToken, client),
+    client.from('diagnoses').select('id', {count: 'exact', head: true}),
+  ]);
+
+  const activeDevices = devices.filter((dev) => dev.status === 'active').length;
+  const lastSyncedAt =
+    devices
+      .map((dev) => dev.last_sync_at)
+      .filter((ts): ts is string => typeof ts === 'string' && ts.length > 0)
+      .sort()
+      .at(-1) ?? null;
+
+  return {
+    scope: 'user',
+    total_devices: devices.length,
+    active_devices: activeDevices,
+    total_synced_diagnoses: countRes.count ?? 0,
+    last_synced_at: lastSyncedAt,
+    devices,
+  };
+}
+
+interface RawDiagnosisHeader {
+  id: string;
+  device_id: string | null;
+  category_id: string | null;
+  source_type: string;
+  diagnosis_status: string;
+  diagnosis_summary: string;
+  confidence_score: number;
+  top_conclusion: string | null;
+  agent_version: string | null;
+  knowledge_base_version: string | null;
+  collected_facts: string[] | null;
+  evidence: EvidenceItem[] | null;
+  unsupported_sensors: string[] | null;
+  telemetry_snapshot: HardwareSnapshot | null;
+  inference_trace: string[] | null;
+  diagnosed_at: string;
+  synced_at: string | null;
+  created_at: string;
+  devices?: {
+    device_name?: string;
+    operating_system?: string;
+    hostname?: string;
+  } | null;
+  diagnosis_symptoms?: Array<{
+    symptom_code: string;
+    symptom_name: string;
+    description: string | null;
+    is_unknown: boolean;
+  }>;
+  diagnosis_results?: Array<{
+    rule_code: string;
+    title: string;
+    category_id: string;
+    category_name: string;
+    suspected_cause: string;
+    recommendation: string;
+    solutions: string[];
+    priority: string;
+    match_type: string;
+    match_label: string;
+    match_percentage: number;
+    matched_count: number;
+    total_conditions: number;
+    matched_symptoms: SymptomRef[];
+    missing_symptoms: SymptomRef[];
+    reason: string;
+    derived_fact: string;
+    rank_order: number;
+  }>;
 }
 
 export async function fetchCloudDiagnoses(
-  accessToken: string,
-  options: {deviceId?: string; limit?: number} = {},
+  _accessToken?: string,
+  options: {deviceId?: string; sourceType?: string; limit?: number} = {},
+  clientOverride?: SupabaseClient | null,
 ): Promise<CloudDiagnosisSummary[]> {
-  const params = new URLSearchParams();
-  if (options.deviceId) params.set('device_id', options.deviceId);
-  params.set('limit', String(options.limit ?? 30));
-  const res = await requestCloudJson<{items: CloudDiagnosisSummary[]}>(
-    `/v1/diagnoses?${params.toString()}`,
-    {
-      token: accessToken,
-    },
-  );
-  return res.items;
+  const client = requireClient(clientOverride);
+  const limit = Math.max(1, Math.min(options.limit ?? 30, 100));
+
+  let query = client
+    .from('diagnoses')
+    .select(
+      `
+      id,
+      device_id,
+      category_id,
+      source_type,
+      diagnosis_status,
+      diagnosis_summary,
+      confidence_score,
+      top_conclusion,
+      agent_version,
+      knowledge_base_version,
+      diagnosed_at,
+      synced_at,
+      created_at,
+      devices ( device_name, operating_system, hostname ),
+      diagnosis_symptoms ( symptom_code, symptom_name, description, is_unknown ),
+      diagnosis_results ( rule_code, rank_order )
+      `,
+    )
+    .order('diagnosed_at', {ascending: false})
+    .limit(limit);
+
+  if (options.deviceId) {
+    query = query.eq('device_id', options.deviceId);
+  }
+  if (options.sourceType) {
+    query = query.eq('source_type', options.sourceType);
+  }
+
+  const {data, error} = await query;
+  if (error) {
+    throw new ApiError('Gagal mengambil daftar diagnosis dari database Supabase.', 400);
+  }
+
+  return ((data ?? []) as unknown as RawDiagnosisHeader[]).map((row) => {
+    const validSymptoms = (row.diagnosis_symptoms ?? []).filter((s) => !s.is_unknown);
+    const orderedRules = [...(row.diagnosis_results ?? [])].sort(
+      (a, b) => (a.rank_order ?? 0) - (b.rank_order ?? 0),
+    );
+    const ruleIds = orderedRules.map((r) => r.rule_code);
+
+    return {
+      id: row.id,
+      device_id: row.device_id ?? '',
+      device_name:
+        row.devices?.device_name ??
+        (row.source_type === 'manual' ? 'Diagnosis Manual Web' : 'Perangkat Lokal'),
+      device_os_name: row.devices?.operating_system ?? '-',
+      hostname: row.devices?.hostname ?? '-',
+      category_id: row.category_id,
+      source_type: row.source_type,
+      status: row.diagnosis_status,
+      agent_version: row.agent_version,
+      knowledge_base_version: row.knowledge_base_version,
+      symptom_count: validSymptoms.length,
+      selected_symptoms: validSymptoms.map((s) => ({
+        id: s.symptom_code,
+        label: s.symptom_name,
+        description: s.description,
+      })),
+      matched_rule_count: ruleIds.length,
+      matched_rule_ids: ruleIds,
+      top_conclusion: row.top_conclusion,
+      highest_match_pct: Number(row.confidence_score ?? 0),
+      summary_message: row.diagnosis_summary,
+      diagnosed_at: row.diagnosed_at,
+      synced_at: row.synced_at ?? row.created_at,
+      created_at: row.created_at,
+    };
+  });
 }
 
-export function fetchCloudDiagnosisDetail(
-  accessToken: string,
+export async function fetchCloudDiagnosisDetail(
+  _accessToken: string | undefined,
   diagnosisId: string,
+  clientOverride?: SupabaseClient | null,
 ): Promise<CloudDiagnosisDetail> {
-  return requestCloudJson<CloudDiagnosisDetail>(
-    `/v1/diagnoses/${encodeURIComponent(diagnosisId)}`,
-    {
-      token: accessToken,
-    },
+  const client = requireClient(clientOverride);
+  const {data, error} = await client
+    .from('diagnoses')
+    .select(
+      `
+      id,
+      device_id,
+      category_id,
+      source_type,
+      diagnosis_status,
+      diagnosis_summary,
+      confidence_score,
+      top_conclusion,
+      agent_version,
+      knowledge_base_version,
+      collected_facts,
+      evidence,
+      unsupported_sensors,
+      telemetry_snapshot,
+      inference_trace,
+      diagnosed_at,
+      synced_at,
+      created_at,
+      devices ( device_name, operating_system, hostname ),
+      diagnosis_symptoms ( symptom_code, symptom_name, description, is_unknown ),
+      diagnosis_results (
+        rule_code,
+        title,
+        category_id,
+        category_name,
+        suspected_cause,
+        recommendation,
+        solutions,
+        priority,
+        match_type,
+        match_label,
+        match_percentage,
+        matched_count,
+        total_conditions,
+        matched_symptoms,
+        missing_symptoms,
+        reason,
+        derived_fact,
+        rank_order
+      )
+      `,
+    )
+    .eq('id', diagnosisId)
+    .maybeSingle();
+
+  if (error || !data) {
+    throw new ApiError('Detail diagnosis tidak ditemukan atau tidak dimiliki akun ini.', 404);
+  }
+
+  const row = data as unknown as RawDiagnosisHeader;
+  const allSymptoms = row.diagnosis_symptoms ?? [];
+  const validSymptoms: SymptomRef[] = allSymptoms
+    .filter((s) => !s.is_unknown)
+    .map((s) => ({id: s.symptom_code, label: s.symptom_name, description: s.description}));
+  const unknownSymptoms = allSymptoms.filter((s) => s.is_unknown).map((s) => s.symptom_code);
+
+  const orderedResults = [...(row.diagnosis_results ?? [])].sort(
+    (a, b) => (a.rank_order ?? 0) - (b.rank_order ?? 0),
   );
+  const matchedRules: MatchedRule[] = orderedResults.map((r) => ({
+    rule_id: r.rule_code,
+    title: r.title,
+    category_id: r.category_id,
+    category_name: r.category_name,
+    severity: r.priority,
+    match_type: r.match_type === 'full' ? 'full' : 'partial',
+    match_label: r.match_label,
+    match_percentage: Number(r.match_percentage ?? 0),
+    matched_count: Number(r.matched_count ?? 0),
+    total_conditions: Number(r.total_conditions ?? 0),
+    matched_symptoms: r.matched_symptoms ?? [],
+    missing_symptoms: r.missing_symptoms ?? [],
+    conclusion: r.suspected_cause,
+    reason: r.reason,
+    solutions: r.solutions ?? (r.recommendation ? [r.recommendation] : []),
+    derived_fact: r.derived_fact,
+  }));
+
+  return {
+    id: row.id,
+    diagnosis_id: row.id,
+    device_id: row.device_id ?? '',
+    device_name:
+      row.devices?.device_name ??
+      (row.source_type === 'manual' ? 'Diagnosis Manual Web' : 'Perangkat Lokal'),
+    device_os_name: row.devices?.operating_system ?? '-',
+    hostname: row.devices?.hostname ?? '-',
+    category_id: row.category_id,
+    source_type: row.source_type,
+    status: row.diagnosis_status,
+    agent_version: row.agent_version,
+    knowledge_base_version: row.knowledge_base_version,
+    symptom_count: validSymptoms.length,
+    selected_symptoms: validSymptoms,
+    unknown_symptoms: unknownSymptoms,
+    collected_facts: row.collected_facts ?? [],
+    evidence: row.evidence ?? [],
+    unsupported_sensors: row.unsupported_sensors ?? [],
+    telemetry_snapshot: row.telemetry_snapshot ?? null,
+    matched_rules: matchedRules,
+    matched_rule_count: matchedRules.length,
+    matched_rule_ids: matchedRules.map((r) => r.rule_id),
+    top_conclusion: row.top_conclusion,
+    highest_match_pct: Number(row.confidence_score ?? 0),
+    inference_trace: row.inference_trace ?? [],
+    formula_explanation:
+      'Tingkat kecocokan dihitung dengan rumus: (Jumlah gejala/fakta yang memenuhi kondisi aturan / Total kondisi pada aturan) x 100%.',
+    summary_message: row.diagnosis_summary,
+    diagnosed_at: row.diagnosed_at,
+    synced_at: row.synced_at ?? row.created_at,
+    created_at: row.created_at,
+  };
+}
+
+export async function saveWebDiagnosisToSupabase(
+  params: {
+    result: DiagnosisResponse;
+    sourceType?: 'manual' | 'telemetry';
+    telemetrySnapshot?: HardwareSnapshot | null;
+    knowledgeBaseVersion?: string;
+  },
+  clientOverride?: SupabaseClient | null,
+): Promise<{id: string; created_at: string} | null> {
+  const client = clientOverride ?? getSupabaseClient();
+  if (!client) return null;
+
+  const {data: sessionData} = await client.auth.getSession();
+  const userId = sessionData.session?.user?.id;
+  if (!userId) return null;
+
+  const {
+    result,
+    sourceType = 'manual',
+    telemetrySnapshot = null,
+    knowledgeBaseVersion = '2026.12.1',
+  } = params;
+
+  const diagnosisId =
+    result.diagnosis_id && /^[0-9a-fA-F-]{36}$/.test(result.diagnosis_id)
+      ? result.diagnosis_id
+      : crypto.randomUUID();
+  const nowIso = result.created_at ?? new Date().toISOString();
+  const topRule = result.matched_rules[0] ?? null;
+
+  const {error: insertErr} = await client.from('diagnoses').insert({
+    id: diagnosisId,
+    user_id: userId,
+    device_id: null,
+    idempotency_key: diagnosisId,
+    category_id: result.category_id,
+    source_type: sourceType,
+    diagnosis_status: result.status,
+    diagnosis_summary: result.summary_message,
+    confidence_score: topRule ? topRule.match_percentage : 0,
+    top_conclusion: topRule ? topRule.title : null,
+    agent_version: null,
+    knowledge_base_version: knowledgeBaseVersion,
+    collected_facts: result.collected_facts ?? result.selected_symptoms.map((s) => s.id),
+    evidence: result.evidence ?? [],
+    unsupported_sensors: result.unsupported_sensors ?? [],
+    telemetry_snapshot: telemetrySnapshot,
+    inference_trace: result.inference_trace,
+    diagnosed_at: nowIso,
+    synced_at: nowIso,
+  });
+
+  if (insertErr) {
+    throw new ApiError('Gagal menyimpan riwayat diagnosis ke database Supabase.', 400);
+  }
+
+  const symptomRows = [
+    ...result.selected_symptoms.map((s) => ({
+      diagnosis_id: diagnosisId,
+      symptom_code: s.id,
+      symptom_name: s.label,
+      description: s.description ?? null,
+      detected_value: null,
+      is_unknown: false,
+    })),
+    ...result.unknown_symptoms.map((code) => ({
+      diagnosis_id: diagnosisId,
+      symptom_code: code,
+      symptom_name: code,
+      description: null,
+      detected_value: null,
+      is_unknown: true,
+    })),
+  ];
+
+  if (symptomRows.length > 0) {
+    await client.from('diagnosis_symptoms').insert(symptomRows);
+  }
+
+  if (result.matched_rules.length > 0) {
+    const resultRows = result.matched_rules.map((r, index) => ({
+      diagnosis_id: diagnosisId,
+      rule_code: r.rule_id,
+      title: r.title,
+      category_id: r.category_id,
+      category_name: r.category_name,
+      suspected_cause: r.conclusion,
+      recommendation: r.solutions[0] ?? r.reason,
+      solutions: r.solutions,
+      priority: r.severity,
+      match_type: r.match_type,
+      match_label: r.match_label,
+      match_percentage: r.match_percentage,
+      matched_count: r.matched_count,
+      total_conditions: r.total_conditions,
+      matched_symptoms: r.matched_symptoms,
+      missing_symptoms: r.missing_symptoms,
+      reason: r.reason,
+      derived_fact: r.derived_fact,
+      rank_order: index,
+    }));
+    await client.from('diagnosis_results').insert(resultRows);
+  }
+
+  return {id: diagnosisId, created_at: nowIso};
+}
+
+export async function deleteCloudDiagnosis(
+  diagnosisId: string,
+  clientOverride?: SupabaseClient | null,
+): Promise<void> {
+  const client = requireClient(clientOverride);
+  const {error} = await client.from('diagnoses').delete().eq('id', diagnosisId);
+  if (error) {
+    throw new ApiError('Gagal menghapus catatan diagnosis dari Supabase.', 400);
+  }
 }

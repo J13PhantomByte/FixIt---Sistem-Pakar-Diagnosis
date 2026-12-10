@@ -1,14 +1,15 @@
-"""Pengujian fungsional dan keamanan untuk mesin Forward Chaining, CLI Bridge, dan SQLite."""
+"""Pengujian fungsional dan keamanan untuk mesin Forward Chaining & Knowledge Base FixIt."""
 
 from __future__ import annotations
 
-import tempfile
 import unittest
-from pathlib import Path
 
-from backend.app.cli_bridge import handle_command
 from backend.app.engine.forward_chaining import run_forward_chaining
-from backend.app.models.database import SQLiteDiagnosisRepository
+from backend.app.engine.telemetry_mapper import (
+    diagnose_from_telemetry,
+    validate_telemetry_payload_stdlib,
+)
+from backend.app.knowledge_base.data import CATEGORIES, RULES, SYMPTOMS
 
 
 class TestFixItExpertSystem(unittest.TestCase):
@@ -50,16 +51,22 @@ class TestFixItExpertSystem(unittest.TestCase):
         self.assertEqual(r05["match_percentage"], 100.0)
         self.assertEqual(r05["derived_fact"], "F_SYSTEM_FREEZE")
 
-    def test_06_gejala_kosong_ditolak(self) -> None:
-        status_code, body = handle_command({"action": "diagnose", "symptom_ids": []})
-        self.assertEqual(status_code, 422)
-        self.assertIn("detail", body)
-
-    def test_07_gejala_tidak_dikenal(self) -> None:
-        result = run_forward_chaining(["G999", "UNKNOWN_FACT"])
+    def test_06_gejala_kosong_dan_input_aman(self) -> None:
+        result = run_forward_chaining([])
         self.assertEqual(result["status"], "no_valid_symptoms")
         self.assertEqual(result["matched_rules"], [])
-        self.assertEqual(result["unknown_symptoms"], ["G999", "UNKNOWN_FACT"])
+        self.assertGreaterEqual(len(CATEGORIES), 6)
+        self.assertGreaterEqual(len(RULES), 12)
+        self.assertGreaterEqual(len(SYMPTOMS), 30)
+
+    def test_07_gejala_tidak_dikenal(self) -> None:
+        result = run_forward_chaining(["G999", "UNKNOWN_FACT", "<script>alert(1)</script>"])
+        self.assertEqual(result["status"], "no_valid_symptoms")
+        self.assertEqual(result["matched_rules"], [])
+        self.assertEqual(
+            result["unknown_symptoms"],
+            ["G999", "UNKNOWN_FACT", "<SCRIPT>ALERT(1)</SCRIPT>"],
+        )
 
     def test_08_beberapa_gejala_sekaligus_lintas_kategori(self) -> None:
         result = run_forward_chaining(["G01", "G02", "G03", "G06", "G07", "G08", "G09"])
@@ -76,87 +83,35 @@ class TestFixItExpertSystem(unittest.TestCase):
         self.assertEqual(result["status"], "no_match")
         self.assertEqual(result["matched_rules"], [])
 
-    def test_10_input_tidak_valid_dan_keamanan(self) -> None:
-        # SQL injection / XSS payload pada symptom_ids ditolak regex validator
-        code_xss, _ = handle_command(
-            {"action": "diagnose", "symptom_ids": ["<script>alert(1)</script>"]}
+    def test_10_telemetry_validator_dan_r10_tampilan(self) -> None:
+        result = run_forward_chaining(["G25", "G26"], category_id="tampilan_audio")
+        self.assertEqual(result["status"], "full_match")
+        self.assertEqual(result["matched_rules"][0]["rule_id"], "R10")
+        self.assertEqual(result["matched_rules"][0]["match_percentage"], 100.0)
+
+        ok_missing, err_missing = validate_telemetry_payload_stdlib(
+            {"consent_granted": False, "telemetry": {}}
         )
-        self.assertEqual(code_xss, 422)
+        self.assertFalse(ok_missing)
+        self.assertIsNotNone(err_missing)
 
-        # Melebihi batas maksimal 15 gejala per request ditolak
-        too_many = [f"G{i:02d}" for i in range(1, 20)]
-        code_limit, _ = handle_command({"action": "diagnose", "symptom_ids": too_many})
-        self.assertEqual(code_limit, 400)
-
-        # Kategori tidak valid ditolak
-        code_cat, _ = handle_command(
-            {"action": "diagnose", "symptom_ids": ["G01", "G02"], "category_id": "invalid_cat"}
+        snap = {
+            "cpu": {"utilization_percent": 94.0, "temperature_celsius": 54.0, "status": "critical"},
+            "ram": {"utilization_percent": 91.0, "status": "critical"},
+            "storage": {"utilization_percent": 35.0, "status": "normal"},
+            "gpu": {"status": "unsupported"},
+            "battery": {"present": False, "status": "unsupported"},
+            "network": {"connected": True},
+            "system": {"os_family": "windows", "os_name": "Windows 11", "architecture": "AMD64"},
+        }
+        ok_valid, err_valid = validate_telemetry_payload_stdlib(
+            {"consent_granted": True, "telemetry": snap}
         )
-        self.assertEqual(code_cat, 400)
-
-    def test_11_sqlite_repository_crud(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            db_path = Path(tmp_dir) / "test_fixit.db"
-            repo = SQLiteDiagnosisRepository(db_path)
-            result = run_forward_chaining(["G25", "G26"], category_id="tampilan_audio")
-            saved = repo.save_diagnosis("tampilan_audio", result)
-
-            history = repo.list_history()
-            self.assertEqual(len(history), 1)
-            self.assertEqual(history[0]["id"], saved["id"])
-            self.assertEqual(history[0]["highest_match_pct"], 100.0)
-
-            detail = repo.get_history_by_id(saved["id"])
-            self.assertIsNotNone(detail)
-            assert detail is not None
-            self.assertEqual(detail["matched_rules"][0]["rule_id"], "R10")
-
-            deleted = repo.delete_history_by_id(saved["id"])
-            self.assertTrue(deleted)
-            self.assertIsNone(repo.get_history_by_id(saved["id"]))
-
-
-try:
-    from fastapi.testclient import TestClient
-
-    from backend.app.main import create_app
-
-    HAS_FASTAPI = True
-except ImportError:
-    HAS_FASTAPI = False
-
-
-@unittest.skipUnless(HAS_FASTAPI, "FastAPI/httpx belum terpasang di environment ini")
-class TestFastApiEndpoints(unittest.TestCase):
-    def setUp(self) -> None:
-        self.client = TestClient(create_app())
-
-    def test_health_and_categories_and_security_headers(self) -> None:
-        resp = self.client.get("/api/health")
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
-        body = resp.json()
-        self.assertEqual(body["status"], "ok")
-        self.assertGreaterEqual(body["rules_count"], 12)
-
-        cats = self.client.get("/api/categories")
-        self.assertEqual(cats.status_code, 200)
-        self.assertGreaterEqual(len(cats.json()["categories"]), 6)
-
-    def test_diagnose_validation_and_inference(self) -> None:
-        bad = self.client.post("/api/diagnose", json={"symptom_ids": []})
-        self.assertEqual(bad.status_code, 422)
-
-        ok = self.client.post(
-            "/api/diagnose",
-            json={"category_id": "performa", "symptom_ids": ["G01", "G02", "G03"], "save_history": False},
-        )
-        self.assertEqual(ok.status_code, 200)
-        data = ok.json()
-        self.assertEqual(data["status"], "full_match")
-        self.assertEqual(data["matched_rules"][0]["rule_id"], "R01")
+        self.assertTrue(ok_valid, msg=err_valid)
+        diag = diagnose_from_telemetry(snap)
+        self.assertEqual(diag["status"], "full_match")
+        self.assertIn("R13", [r["rule_id"] for r in diag["matched_rules"]])
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

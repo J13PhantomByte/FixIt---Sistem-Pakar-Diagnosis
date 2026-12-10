@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag rilis (contoh: v1.0.0)"
+        description: "Tag rilis (contoh: v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -26,20 +26,19 @@ jobs:
         with:
           python-version: "3.15"
           cache: "pip"
+          cache-dependency-path: agent/requirements.txt
 
-      - name: Install Python dependencies
+      - name: Install Agent dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
           pip install -r agent/requirements.txt
 
-      - name: Lint Python codebase with Ruff
-        run: |
-          ruff check .
+      - name: Compile Python sources
+        run: python -m compileall -q agent backend
 
-      - name: Run automated backend and agent tests
+      - name: Run automated Forward Chaining, Agent & Sync tests
         run: |
-          python -m pytest backend/tests/test_diagnosis.py backend/tests/test_agent.py -v
+          python -m unittest backend/tests/test_diagnosis.py backend/tests/test_agent.py backend/tests/test_local_diagnosis_sync.py -v
 
       - name: Build FixIt-Diagnostic-Agent.exe with PyInstaller
         run: |

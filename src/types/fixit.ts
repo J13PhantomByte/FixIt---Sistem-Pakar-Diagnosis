@@ -1,4 +1,4 @@
-export type AppRoute = 'beranda' | 'diagnosis' | 'agent' | 'alat' | 'riwayat';
+export type AppRoute = 'beranda' | 'diagnosis' | 'agent' | 'alat' | 'riwayat' | 'reset-password';
 
 export type OsFamily = 'windows' | 'macos' | 'linux';
 

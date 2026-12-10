@@ -33,6 +33,7 @@ from agent.security import (  # noqa: E402
 )
 from agent.sync_client import (  # noqa: E402
     DEFAULT_CLOUD_API_URL,
+    DEFAULT_WEB_DASHBOARD_URL,
     BackgroundSyncWorker,
     CloudSyncClient,
 )
@@ -115,8 +116,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cloud-url",
         type=str,
-        default=os.getenv("FIXIT_CLOUD_API_URL", DEFAULT_CLOUD_API_URL),
-        help=f"URL backend cloud FixIt (default: {DEFAULT_CLOUD_API_URL}).",
+        default=DEFAULT_CLOUD_API_URL,
+        help="URL project Supabase (https://<PROJECT-REF>.supabase.co) untuk sinkronisasi Edge Functions.",
     )
     parser.add_argument(
         "--device-name",
@@ -466,10 +467,21 @@ def main(argv: list[str] | None = None) -> int:
     sync_worker = BackgroundSyncWorker(sync_client=sync_client, poll_interval_seconds=10.0)
     sync_worker.start()
 
+    if sync_client.is_cloud_paired():
+        def _refresh_device_registration() -> None:
+            try:
+                snap = collector.collect(force_refresh=False).to_dict()
+                sync_client.register_device_metadata(extract_safe_device_info(snap))
+            except Exception:
+                pass
+
+        threading.Thread(target=_refresh_device_registration, daemon=True).start()
+
     tray_controller: WindowsTrayController | None = None
     if args.tray:
-        creds = sync_client.get_paired_credentials()
-        dashboard_url = (creds.get("cloud_api_url") if creds else None) or args.cloud_url
+        dashboard_url = (
+            os.getenv("FIXIT_DASHBOARD_URL") or DEFAULT_WEB_DASHBOARD_URL
+        ).strip() or DEFAULT_WEB_DASHBOARD_URL
 
         def _tray_diagnose() -> None:
             snap = collector.collect(force_refresh=True)

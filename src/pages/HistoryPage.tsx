@@ -1,7 +1,11 @@
 import {useCallback, useEffect, useState} from 'react';
 import {DiagnosisResultView} from '../components/DiagnosisResultView';
 import {ApiError, deleteHistoryRecord, fetchHistory, fetchHistoryDetail} from '../services/api';
-import {fetchCloudDiagnoses, fetchCloudDiagnosisDetail} from '../services/cloudApi';
+import {
+  deleteCloudDiagnosis,
+  fetchCloudDiagnoses,
+  fetchCloudDiagnosisDetail,
+} from '../services/cloudApi';
 import {subscribeCloudUpdates} from '../services/realtimeClient';
 import type {
   CloudDiagnosisSummary,
@@ -130,8 +134,13 @@ export function HistoryPage({
     setDeletingId(recordId);
     setActionError(null);
     try {
-      await deleteHistoryRecord(recordId);
-      setItems((prev) => prev.filter((item) => item.id !== recordId));
+      if (activeTab === 'cloud' && cloudAccessToken) {
+        await deleteCloudDiagnosis(recordId);
+        setCloudItems((prev) => prev.filter((item) => item.id !== recordId));
+      } else {
+        await deleteHistoryRecord(recordId);
+        setItems((prev) => prev.filter((item) => item.id !== recordId));
+      }
       if (selectedDetail?.id === recordId) {
         setSelectedDetail(null);
       }
@@ -203,13 +212,15 @@ export function HistoryPage({
         <div>
           <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
             {activeTab === 'cloud'
-              ? `Sinkronisasi Cloud${cloudUser ? ` · ${cloudUser.email}` : ''}`
-              : 'Penyimpanan Lokal · SQLite'}
+              ? `Supabase PostgreSQL & Realtime${cloudUser ? ` · ${cloudUser.email}` : ''}`
+              : cloudAccessToken
+                ? `Riwayat Akun Supabase${cloudUser ? ` · ${cloudUser.email}` : ''}`
+                : 'Riwayat Browser Lokal (Mode Tamu)'}
           </p>
           <h1 className="mt-2 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">Riwayat Diagnosis</h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#CBD5E1]">
             Daftar sesi diagnosis manual maupun hasil pemindaian lokal dari FixIt Diagnostic Agent
-            yang tersinkron ke cloud.
+            yang tersinkron ke akun Supabase Anda.
           </p>
           <div className="mt-4 flex flex-wrap gap-2">
             <button
@@ -224,7 +235,7 @@ export function HistoryPage({
                   : 'border border-[#263859] bg-[#111C33] text-[#CBD5E1] hover:border-[#22D3EE]'
               }`}
             >
-              Riwayat Lokal Web
+              Semua Riwayat Diagnosis
             </button>
             <button
               type="button"
@@ -342,14 +353,25 @@ export function HistoryPage({
                   <p className="mt-1 line-clamp-2 text-sm text-[#CBD5E1]">{item.summary_message}</p>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={loadingDetailId === item.id}
-                  onClick={() => void handleViewDetail(item.id)}
-                  className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#263859] bg-[#182642] px-4 py-2 text-xs font-semibold text-[#22D3EE] whitespace-nowrap shrink-0 hover:border-[#22D3EE] disabled:opacity-50"
-                >
-                  {loadingDetailId === item.id ? 'Memuat...' : 'Lihat Detail'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={loadingDetailId === item.id}
+                    onClick={() => void handleViewDetail(item.id)}
+                    className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#263859] bg-[#182642] px-4 py-2 text-xs font-semibold text-[#22D3EE] whitespace-nowrap shrink-0 hover:border-[#22D3EE] disabled:opacity-50"
+                  >
+                    {loadingDetailId === item.id ? 'Memuat...' : 'Lihat Detail'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingId === item.id}
+                    onClick={() => void handleDelete(item.id)}
+                    aria-label={`Hapus riwayat ${item.top_conclusion ?? item.id}`}
+                    className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#263859] bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0 hover:border-[#FB7185] hover:text-[#FB7185] disabled:opacity-50"
+                  >
+                    {deletingId === item.id ? 'Menghapus...' : 'Hapus'}
+                  </button>
+                </div>
               </article>
             ))}
           </div>

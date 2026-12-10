@@ -1,0 +1,27 @@
+# FixIt Supabase Project Configuration
+# Edge Functions perform explicit cryptographic verification of Supabase User JWTs
+# and revocable Device Tokens (fxt_dev_...) inside each function handler.
+
+[api]
+enabled = true
+
+[auth]
+enabled = true
+
+[functions.device-pair]
+verify_jwt = false
+
+[functions.device-register]
+verify_jwt = false
+
+[functions.diagnosis-sync]
+verify_jwt = false
+
+[functions.device-status]
+verify_jwt = false
+
+[functions.device-disconnect]
+verify_jwt = false
+
+[functions.agent-releases]
+verify_jwt = false

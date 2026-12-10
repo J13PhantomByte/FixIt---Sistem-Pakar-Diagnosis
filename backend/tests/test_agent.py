@@ -15,14 +15,14 @@ from pathlib import Path
 
 from agent.collectors.base import classify_threshold
 from agent.collectors.collector import HardwareCollector
+from agent.diagnosis_engine import run_local_diagnosis
 from agent.local_server import AgentHttpServer
+from agent.local_store import LocalDiagnosisStore
 from agent.security import PairingSessionManager
-from backend.app.cli_bridge import handle_command
-from backend.app.engine.telemetry_mapper import diagnose_from_telemetry
-from backend.app.models.database import SQLiteDiagnosisRepository
-from backend.app.services.github_releases import (
-    _is_safe_github_asset_url,
-    get_latest_agent_release,
+from agent.sync_client import normalize_edge_functions_base_url, validate_cloud_base_url
+from backend.app.engine.telemetry_mapper import (
+    diagnose_from_telemetry,
+    validate_telemetry_payload_stdlib,
 )
 
 
@@ -202,7 +202,7 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
     def _sample_telemetry(self, **overrides: dict) -> dict:
         base = {
             "collected_at": "2026-12-09T04:00:00+00:00",
-            "agent_version": "1.0.0",
+            "agent_version": "1.1.0",
             "cpu": {
                 "processor_name": "Intel Core i5-1240P",
                 "utilization_percent": 18.0,
@@ -266,31 +266,20 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
 
     def test_04_telemetry_validation_rejects_missing_consent_or_invalid_ranges(self) -> None:
         valid_snap = self._sample_telemetry()
-        code, body = handle_command(
-            {
-                "action": "diagnose_telemetry",
-                "consent_granted": False,
-                "save_history": False,
-                "telemetry": valid_snap,
-            }
+        ok_no_consent, msg_no_consent = validate_telemetry_payload_stdlib(
+            {"consent_granted": False, "telemetry": valid_snap}
         )
-        self.assertEqual(code, 422)
-        self.assertIn("detail", body)
+        self.assertFalse(ok_no_consent)
+        self.assertIsNotNone(msg_no_consent)
 
         bad_cpu = self._sample_telemetry(cpu={"utilization_percent": 150.0})
-        code, body = handle_command(
-            {
-                "action": "diagnose_telemetry",
-                "consent_granted": True,
-                "save_history": False,
-                "telemetry": bad_cpu,
-            }
+        ok_bad_cpu, msg_bad_cpu = validate_telemetry_payload_stdlib(
+            {"consent_granted": True, "telemetry": bad_cpu}
         )
-        self.assertEqual(code, 422)
-        self.assertIn("detail", body)
+        self.assertFalse(ok_bad_cpu)
+        self.assertIsNotNone(msg_bad_cpu)
 
     def test_05_telemetry_rules_forward_chaining_matches_and_no_match(self) -> None:
-        # Skenario A: CPU kritis + RAM kritis -> R13 (100%)
         overload = self._sample_telemetry(
             cpu={"utilization_percent": 94.0, "status": "critical"},
             ram={"utilization_percent": 91.0, "status": "critical"},
@@ -302,7 +291,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         self.assertEqual(res_r13["source_type"], "telemetry")
         self.assertTrue(len(res_r13["evidence"]) >= 2)
 
-        # Skenario B: Penyimpanan kritis + RAM meningkat -> R14 (100%)
         disk_mem = self._sample_telemetry(
             storage={"utilization_percent": 95.0, "status": "critical"},
             ram={"utilization_percent": 80.0, "status": "warning"},
@@ -310,7 +298,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         res_r14 = diagnose_from_telemetry(disk_mem)
         self.assertIn("R14", [r["rule_id"] for r in res_r14["matched_rules"]])
 
-        # Skenario C: Suhu CPU tinggi + Thermal Throttling -> R15 (100%)
         thermal = self._sample_telemetry(
             cpu={
                 "utilization_percent": 82.0,
@@ -323,7 +310,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         res_r15 = diagnose_from_telemetry(thermal)
         self.assertIn("R15", [r["rule_id"] for r in res_r15["matched_rules"]])
 
-        # Skenario D: Pembacaan normal -> no_match dengan pesan eksplisit dan sensor unsupported tercatat
         normal = self._sample_telemetry()
         res_ok = diagnose_from_telemetry(normal)
         self.assertEqual(res_ok["status"], "no_match")
@@ -331,60 +317,46 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         self.assertTrue(res_ok["summary_message"].startswith("Tidak ada aturan diagnosis yang cocok."))
         self.assertGreaterEqual(len(res_ok["unsupported_sensors"]), 1)
 
-    def test_06_telemetry_diagnosis_persisted_to_sqlite(self) -> None:
+    def test_06_local_diagnosis_persisted_in_agent_sync_queue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            db_path = Path(tmp_dir) / "test_telemetry.db"
-            repo = SQLiteDiagnosisRepository(db_path)
+            db_path = Path(tmp_dir) / "agent_sync.db"
+            store = LocalDiagnosisStore(db_path)
 
             overload = self._sample_telemetry(
                 cpu={"utilization_percent": 92.0, "status": "critical"},
                 ram={"utilization_percent": 88.0, "status": "critical"},
             )
-            result = diagnose_from_telemetry(overload)
-            saved = repo.save_diagnosis(
-                category_id=None,
-                result=result,
-                source_type="telemetry",
-                telemetry_snapshot=overload,
-            )
+            diagnosis = run_local_diagnosis(telemetry=overload, consent_granted=True)
+            saved = store.save_diagnosis(diagnosis)
+            self.assertEqual(saved["sync_status"], "pending")
 
-            items = repo.list_history()
-            self.assertEqual(len(items), 1)
-            self.assertEqual(items[0]["source_type"], "telemetry")
-
-            detail = repo.get_history_by_id(saved["id"])
+            detail = store.get_diagnosis(diagnosis["diagnosis_id"])
             self.assertIsNotNone(detail)
             assert detail is not None
-            self.assertEqual(detail["source_type"], "telemetry")
-            self.assertGreaterEqual(len(detail["evidence"]), 2)
-            self.assertIsNotNone(detail["telemetry_snapshot"])
-            self.assertEqual(detail["telemetry_snapshot"]["system"]["hostname"], "FIXIT-PC")
-
-            self.assertTrue(repo.delete_history_by_id(saved["id"]))
-
-    def test_07_github_releases_never_fabricates_urls(self) -> None:
-        old_val = os.environ.get("FIXIT_DISABLE_GITHUB_LOOKUP")
-        os.environ["FIXIT_DISABLE_GITHUB_LOOKUP"] = "1"
-        try:
-            release = get_latest_agent_release(force_refresh=True)
-            self.assertFalse(release["published"])
-            self.assertIsNone(release["windows_installer"])
-            self.assertIsNone(release["windows_portable"])
-            self.assertEqual(release["linux_status"], "source_only")
-            self.assertEqual(release["macos_status"], "source_only")
-        finally:
-            if old_val is None:
-                os.environ.pop("FIXIT_DISABLE_GITHUB_LOOKUP", None)
-            else:
-                os.environ["FIXIT_DISABLE_GITHUB_LOOKUP"] = old_val
-
-        self.assertTrue(
-            _is_safe_github_asset_url(
-                "https://github.com/J13PhantomByte/FixIt---Sistem-Pakar-Diagnosis/releases/download/v1.0.0/FixIt-Diagnostic-Agent.exe"
+            self.assertEqual(detail["payload"]["source_type"], "local_agent")
+            self.assertGreaterEqual(len(detail["payload"]["evidence"]), 2)
+            self.assertEqual(
+                detail["payload"]["telemetry_snapshot"]["system"]["hostname"],
+                "FIXIT-PC",
             )
+
+    def test_07_supabase_edge_url_normalization_and_https_enforcement(self) -> None:
+        self.assertEqual(
+            normalize_edge_functions_base_url("https://abcd1234.supabase.co/"),
+            "https://abcd1234.supabase.co/functions/v1",
         )
-        self.assertFalse(_is_safe_github_asset_url("http://github.com/evil.exe"))
-        self.assertFalse(_is_safe_github_asset_url("javascript:alert(1)"))
+        self.assertEqual(
+            normalize_edge_functions_base_url("https://abcd1234.supabase.co/functions/v1"),
+            "https://abcd1234.supabase.co/functions/v1",
+        )
+        self.assertEqual(
+            normalize_edge_functions_base_url("http://127.0.0.1:54321"),
+            "http://127.0.0.1:54321/functions/v1",
+        )
+        with self.assertRaises(ValueError):
+            validate_cloud_base_url("http://insecure-remote.example.com")
+        with self.assertRaises(ValueError):
+            validate_cloud_base_url("")
 
     def test_08_health_system_info_vercel_pna_dns_rebinding_and_port_conflict(self) -> None:
         from agent.main import _check_port_available
@@ -400,7 +372,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         vercel_origin = "https://fix-it-sistem-pakar-diagnosis.vercel.app"
 
         try:
-            # 1. GET /health sesuai kontrak sederhana & terstandar
             code, health = _http_request(
                 f"{base}/health",
                 headers={"Origin": vercel_origin},
@@ -410,7 +381,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
             self.assertEqual(health["service"], "FixIt Diagnostic Agent")
             self.assertTrue(health["version"])
 
-            # 2. Preflight OPTIONS dari Vercel HTTPS dengan Private Network Access
             preflight_req = urllib.request.Request(
                 f"{base}/health",
                 method="OPTIONS",
@@ -425,21 +395,18 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
                 self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), vercel_origin)
                 self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
 
-            # 3. Origin tidak dikenal ditolak pada GET maupun OPTIONS (403)
             code, _ = _http_request(
                 f"{base}/health",
                 headers={"Origin": "https://attacker-phishing.vercel.app"},
             )
             self.assertEqual(code, 403)
 
-            # 4. Anti DNS rebinding: Header Host non-lokal ditolak 403
             code, _ = _http_request(
                 f"{base}/health",
                 headers={"Host": f"evil-rebinding.example:{port}"},
             )
             self.assertEqual(code, 403)
 
-            # 5. GET /system-info menolak akses tanpa token, lalu mengizinkan setelah pairing
             code, _ = _http_request(f"{base}/system-info")
             self.assertEqual(code, 401)
 
@@ -465,7 +432,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
             self.assertIn("ram", sys_info)
             self.assertIn("storage", sys_info)
 
-            # 6. Konflik port dideteksi dengan aman (return code 1) tanpa silent fail
             avail, _ = _check_port_available("127.0.0.1", port)
             self.assertFalse(avail)
             exit_code = agent_main(["--port", str(port), "--no-pause"])
@@ -482,7 +448,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         )
         self.assertGreater(mgr.get_pairing_expires_in(), 0)
 
-        # Simulasikan kode pairing kedaluwarsa -> harus ditolak 410 & kode berputar otomatis
         mgr._pairing_issued_at -= 10.0  # noqa: SLF001
         ok, code, _, token = mgr.pair("TTL123", consent_granted=True, origin="https://fixit-ten-orcin.vercel.app")
         self.assertFalse(ok)
@@ -490,14 +455,12 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
         self.assertIsNone(token)
         self.assertNotEqual(mgr.pairing_code, "TTL123")
 
-        # Simulasikan rotasi idle eksplisit
         old_code = mgr.pairing_code
         mgr._pairing_issued_at -= 10.0  # noqa: SLF001
         rotated = mgr.refresh_pairing_code_if_expired()
         self.assertIsNotNone(rotated)
         self.assertNotEqual(rotated, old_code)
 
-        # Pairing sukses dengan kode baru, lalu simulasikan sesi kedaluwarsa
         ok, code, _, active_token = mgr.pair(
             mgr.pairing_code,
             consent_granted=True,
@@ -528,7 +491,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertIn("pairing_expires_in_seconds", health)
 
-            # POST /diagnostics tanpa token ditolak 401
             code, _ = _http_request(
                 f"{base}/diagnostics",
                 method="POST",
@@ -537,7 +499,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
             )
             self.assertEqual(code, 401)
 
-            # Pair dengan origin produksi Vercel resmi
             code, paired = _http_request(
                 f"{base}/api/v1/pair",
                 method="POST",
@@ -548,7 +509,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
             self.assertIn("expires_in_seconds", paired)
             token = paired["session_token"]
 
-            # Operasi valid diterima
             code, diag_ok = _http_request(
                 f"{base}/diagnostics",
                 method="POST",
@@ -560,7 +520,6 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
             self.assertTrue(diag_ok["read_only"])
             self.assertEqual([f["component"] for f in diag_ok["findings"]], ["cpu", "ram"])
 
-            # Parameter liar / perintah shell ditolak 422
             code, _ = _http_request(
                 f"{base}/diagnostics",
                 method="POST",
@@ -644,104 +603,88 @@ class TestDiagnosticAgentAndTelemetry(unittest.TestCase):
                 else:
                     os.environ["FIXIT_AGENT_CONFIG"] = old_cfg
 
-    def test_13_full_end_to_end_agent_to_forward_chaining_flow(self) -> None:
+    def test_13_full_end_to_end_agent_to_local_forward_chaining_flow(self) -> None:
         collector = HardwareCollector(min_interval_seconds=0.1)
         sessions = PairingSessionManager(initial_pairing_code="E2E999")
-        server = AgentHttpServer(("127.0.0.1", 0), collector, sessions)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        base = f"http://127.0.0.1:{port}"
-        vercel_origin = "https://fixit-ten-orcin.vercel.app"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            local_store = LocalDiagnosisStore(Path(tmp_dir) / "e2e_sync.db")
+            server = AgentHttpServer(("127.0.0.1", 0), collector, sessions, local_store=local_store)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            vercel_origin = "https://fixit-ten-orcin.vercel.app"
 
-        try:
-            # 1. Browser memeriksa /api/v1/health
-            code, health = _http_request(
-                f"{base}/api/v1/health",
-                headers={"Origin": vercel_origin},
-            )
-            self.assertEqual(code, 200)
-            self.assertEqual(health["status"], "ready")
-            self.assertFalse(health["paired"])
-            self.assertTrue(health["requires_pairing"])
+            try:
+                code, health = _http_request(
+                    f"{base}/api/v1/health",
+                    headers={"Origin": vercel_origin},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(health["status"], "ready")
+                self.assertFalse(health["paired"])
+                self.assertTrue(health["requires_pairing"])
 
-            # 2. Browser preflight OPTIONS + PNA
-            preflight_req = urllib.request.Request(
-                f"{base}/api/v1/pair",
-                method="OPTIONS",
-                headers={
-                    "Origin": vercel_origin,
-                    "Access-Control-Request-Method": "POST",
-                    "Access-Control-Request-Headers": "Content-Type, Authorization",
-                    "Access-Control-Request-Private-Network": "true",
-                },
-            )
-            with urllib.request.urlopen(preflight_req, timeout=4.0) as resp:
-                self.assertEqual(resp.status, 204)
-                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), vercel_origin)
-                self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
-                self.assertEqual(resp.headers.get("Access-Control-Max-Age"), "600")
+                preflight_req = urllib.request.Request(
+                    f"{base}/api/v1/pair",
+                    method="OPTIONS",
+                    headers={
+                        "Origin": vercel_origin,
+                        "Access-Control-Request-Method": "POST",
+                        "Access-Control-Request-Headers": "Content-Type, Authorization",
+                        "Access-Control-Request-Private-Network": "true",
+                    },
+                )
+                with urllib.request.urlopen(preflight_req, timeout=4.0) as resp:
+                    self.assertEqual(resp.status, 204)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), vercel_origin)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+                    self.assertEqual(resp.headers.get("Access-Control-Max-Age"), "600")
 
-            # 3. User memasukkan kode pairing & consent
-            code, paired = _http_request(
-                f"{base}/api/v1/pair",
-                method="POST",
-                body={"pairing_code": "E2E999", "consent_granted": True},
-                headers={"Origin": vercel_origin},
-            )
-            self.assertEqual(code, 200)
-            self.assertTrue(paired["connected"])
-            token = paired["session_token"]
+                code, paired = _http_request(
+                    f"{base}/api/v1/pair",
+                    method="POST",
+                    body={"pairing_code": "E2E999", "consent_granted": True},
+                    headers={"Origin": vercel_origin},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(paired["connected"])
+                token = paired["session_token"]
 
-            # 4. Frontend mengambil telemetri & memicu scan
-            code, telemetry = _http_request(
-                f"{base}/api/v1/telemetry",
-                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
-            )
-            self.assertEqual(code, 200)
-            self.assertIn("cpu", telemetry)
+                code, telemetry = _http_request(
+                    f"{base}/api/v1/telemetry",
+                    headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+                )
+                self.assertEqual(code, 200)
+                self.assertIn("cpu", telemetry)
 
-            code, scan_data = _http_request(
-                f"{base}/api/v1/scan",
-                method="POST",
-                body={},
-                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
-            )
-            self.assertEqual(code, 200)
-            snapshot = scan_data["snapshot"]
+                code, diag_res = _http_request(
+                    f"{base}/api/v1/diagnose",
+                    method="POST",
+                    body={"consent_granted": True, "symptom_ids": ["G01", "G02"]},
+                    headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(diag_res["diagnosis"]["execution_mode"], "local_forward_chaining")
+                self.assertIn("inference_trace", diag_res["diagnosis"])
 
-            # 5. Frontend mengirim telemetri ke cloud backend -> Forward Chaining
-            diag_code, diag_res = handle_command(
-                {
-                    "action": "diagnose_telemetry",
-                    "consent_granted": True,
-                    "save_history": False,
-                    "telemetry": snapshot,
-                }
-            )
-            self.assertEqual(diag_code, 200)
-            self.assertEqual(diag_res["source_type"], "telemetry")
-            self.assertIn(diag_res["status"], ("full_match", "partial_match", "no_match"))
-            self.assertIn("inference_trace", diag_res)
+                code, disc = _http_request(
+                    f"{base}/api/v1/disconnect",
+                    method="POST",
+                    body={},
+                    headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+                )
+                self.assertEqual(code, 200)
+                self.assertFalse(disc["connected"])
 
-            # 6. Disconnect mengakhiri sesi
-            code, disc = _http_request(
-                f"{base}/api/v1/disconnect",
-                method="POST",
-                body={},
-                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
-            )
-            self.assertEqual(code, 200)
-            self.assertFalse(disc["connected"])
-
-            code, _ = _http_request(
-                f"{base}/api/v1/telemetry",
-                headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
-            )
-            self.assertEqual(code, 401)
-        finally:
-            server.shutdown()
-            server.server_close()
+                code, _ = _http_request(
+                    f"{base}/api/v1/telemetry",
+                    headers={"Authorization": f"Bearer {token}", "Origin": vercel_origin},
+                )
+                self.assertEqual(code, 401)
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

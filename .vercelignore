@@ -3,8 +3,9 @@ __pycache__/
 *.pyc
 node_modules/
 dist/
-backend/data/*.db*
-agent/build/
-agent/dist/
+backend/
+agent/
+supabase/
 .env
 .env.local
+.env*.local
