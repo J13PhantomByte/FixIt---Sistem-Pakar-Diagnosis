@@ -53,6 +53,36 @@ def validate_public_supabase_url(raw_url: str | None) -> str:
     )
 
 
+_PLACEHOLDER_KEY_MARKERS = ("your-", "your_", "placeholder", "changeme", "example")
+
+
+def validate_publishable_key(raw_key: str | None) -> str:
+    cleaned = str(raw_key or "").strip()
+    if not cleaned:
+        raise ValueError(
+            "Publishable key Supabase belum dikonfigurasi (FIXIT_SUPABASE_PUBLISHABLE_KEY)."
+        )
+    if not is_safe_public_key(cleaned):
+        raise ValueError(
+            "Kunci konfigurasi cloud ditolak karena mengandung penanda kredensial rahasia server."
+        )
+    lowered = cleaned.lower()
+    if len(cleaned) < 12 or any(marker in lowered for marker in _PLACEHOLDER_KEY_MARKERS):
+        raise ValueError("Format publishable key Supabase tidak valid atau masih berupa placeholder.")
+    return cleaned
+
+
+def validate_cloud_config(cfg: dict[str, str]) -> dict[str, str]:
+    """Memvalidasi bahwa URL Supabase publik dan publishable key sama-sama valid dan aman."""
+    valid_url = validate_public_supabase_url(cfg.get("supabase_url"))
+    valid_key = validate_publishable_key(cfg.get("supabase_publishable_key"))
+    return {
+        **cfg,
+        "supabase_url": valid_url,
+        "supabase_publishable_key": valid_key,
+    }
+
+
 def _normalize_web_url(raw_url: str | None) -> str:
     candidate = str(raw_url or "").strip().rstrip("/")
     if not candidate:

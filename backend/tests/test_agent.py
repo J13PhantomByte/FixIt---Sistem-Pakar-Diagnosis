@@ -17,11 +17,19 @@ from agent.credentials import AgentCredentialStore, load_or_create_device_uuid
 from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis
 from agent.local_store import LocalDiagnosisStore
 from agent.main import execute_claimed_job, main as agent_main, run_worker_loop
-from agent.sync_client import (
+from agent.sync_client import (  # noqa: E402
+    CloudAuthenticationError,
+    CloudConfigurationError,
+    CloudDatabaseError,
+    CloudEdgeFunctionError,
+    CloudNetworkError,
+    CloudResponseSchemaError,
     CloudSyncClient,
     DeviceConflictError,
     compute_poll_backoff,
+    format_cloud_exception,
     normalize_edge_functions_base_url,
+    redact_response_body,
     redact_secrets,
     validate_cloud_base_url,
 )
@@ -980,6 +988,394 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 agent_logger.addHandler(handler)
             agent_logger.setLevel(prev_level)
             agent_logger.propagate = prev_propagate
+
+    def test_13_registration_error_classification_redaction_and_missing_publishable_key(self) -> None:
+        import io
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = LocalDiagnosisStore(tmp_path / "err_cls.db")
+            creds = AgentCredentialStore(storage_path=tmp_path / "creds.json", use_windows_keyring=False)
+            device_info = extract_safe_device_info(self._sample_telemetry())
+            dev_uuid = "22222222-3333-4444-8555-666666666666"
+
+            # 1. Missing or unsafe publishable key must fail loudly during registration and startup config validation
+            no_key_client = CloudSyncClient(
+                store=store,
+                credential_store=creds,
+                transport=lambda *_args: (201, {}),
+                supabase_publishable_key="",
+            )
+            self.addCleanup(no_key_client.close)
+            with self.assertRaises(CloudConfigurationError):
+                no_key_client.register_anonymous_device(
+                    device_uuid=dev_uuid,
+                    device_info=device_info,
+                    cloud_api_url="https://uzhgqasjjncnyqxypdvt.supabase.co",
+                )
+
+            stderr_missing_key = io.StringIO()
+            stdout_missing_key = io.StringIO()
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "HOME": tmp_dir,
+                        "USERPROFILE": tmp_dir,
+                        "LOCALAPPDATA": tmp_dir,
+                    },
+                    clear=False,
+                ),
+                patch("agent.credentials._win_read_generic_credential", return_value=None),
+                patch("agent.credentials._win_write_generic_credential", return_value=False),
+                patch("agent.credentials._win_delete_generic_credential", return_value=False),
+                patch("agent.config.load_bundled_build_config", return_value={}),
+                patch("agent.config.load_embedded_public_config", return_value={}),
+                patch("agent.config.load_dev_dotenv_config", return_value={}),
+                patch("sys.stdout", stdout_missing_key),
+                patch("sys.stderr", stderr_missing_key),
+            ):
+                os.environ.pop("FIXIT_SUPABASE_PUBLISHABLE_KEY", None)
+                os.environ.pop("VITE_SUPABASE_PUBLISHABLE_KEY", None)
+                os.environ.pop("FIXIT_SUPABASE_ANON_KEY", None)
+                os.environ.pop("VITE_SUPABASE_ANON_KEY", None)
+                missing_key_exit = agent_main(
+                    ["--no-pause", "--cloud-url", "https://uzhgqasjjncnyqxypdvt.supabase.co"]
+                )
+            self.assertEqual(missing_key_exit, 1)
+            self.assertNotIn("[OK] Cloud configuration validated.", stdout_missing_key.getvalue())
+            self.assertIn("Konfigurasi cloud tidak valid", stderr_missing_key.getvalue())
+
+            # 2. Specific HTTP, Network, DB/RLS, Schema, and Conflict errors
+            scenarios: list[tuple[str, object, type[Exception], str, int | None, str | None]] = [
+                (
+                    "invalid_key_401",
+                    (
+                        401,
+                        {
+                            "code": "UNAUTHORIZED_INVALID_API_KEY",
+                            "message": "Invalid API key sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                        },
+                    ),
+                    CloudAuthenticationError,
+                    "authentication",
+                    401,
+                    "UNAUTHORIZED_INVALID_API_KEY",
+                ),
+                (
+                    "forbidden_403",
+                    (403, {"detail": "Origin tidak diizinkan mengakses endpoint ini."}),
+                    CloudAuthenticationError,
+                    "authentication",
+                    403,
+                    None,
+                ),
+                (
+                    "missing_edge_function_404",
+                    (404, {"code": "NOT_FOUND", "message": "Requested function was not found"}),
+                    CloudEdgeFunctionError,
+                    "edge_function_execution",
+                    404,
+                    "NOT_FOUND",
+                ),
+                (
+                    "edge_500",
+                    (500, {"detail": "Konfigurasi server registrasi perangkat belum lengkap."}),
+                    CloudEdgeFunctionError,
+                    "edge_function_execution",
+                    500,
+                    None,
+                ),
+                (
+                    "db_rls_pgrst",
+                    (
+                        404,
+                        {
+                            "code": "PGRST205",
+                            "message": "Could not find the table 'public.device_credentials' in the schema cache",
+                        },
+                    ),
+                    CloudDatabaseError,
+                    "database_access",
+                    404,
+                    "PGRST205",
+                ),
+                (
+                    "db_insert_stage",
+                    (
+                        500,
+                        {
+                            "detail": "Gagal mendaftarkan perangkat baru di basis data cloud.",
+                            "code": "DB_DEVICE_INSERT_FAILED",
+                            "pg_code": "23502",
+                            "stage": "database",
+                        },
+                    ),
+                    CloudDatabaseError,
+                    "database_access",
+                    500,
+                    "DB_DEVICE_INSERT_FAILED",
+                ),
+                (
+                    "duplicate_409",
+                    (409, {"detail": "Perangkat dengan UUID ini sudah terdaftar dan aktif."}),
+                    DeviceConflictError,
+                    "device_registration",
+                    409,
+                    None,
+                ),
+                (
+                    "timeout_error",
+                    TimeoutError("Read timed out"),
+                    CloudNetworkError,
+                    "network_connection",
+                    None,
+                    None,
+                ),
+                (
+                    "invalid_schema_201",
+                    (201, {"device_id": "", "device_token": "fxt_dev_should_not_leak"}),
+                    CloudResponseSchemaError,
+                    "response_validation",
+                    201,
+                    None,
+                ),
+            ]
+
+            for label, outcome, exc_cls, expected_stage, expected_status, expected_code in scenarios:
+                with self.subTest(scenario=label):
+                    captured_headers: list[dict[str, str]] = []
+
+                    def scenario_transport(
+                        _url: str,
+                        _method: str,
+                        headers: dict[str, str],
+                        _body: dict | None,
+                        _timeout: float,
+                        _outcome: object = outcome,
+                        _captured: list[dict[str, str]] = captured_headers,
+                    ) -> tuple[int, dict]:
+                        _captured.append(dict(headers))
+                        if isinstance(_outcome, BaseException):
+                            raise _outcome
+                        return _outcome  # type: ignore[return-value]
+
+                    client = CloudSyncClient(
+                        store=store,
+                        credential_store=creds,
+                        transport=scenario_transport,
+                        supabase_publishable_key="sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                    )
+                    try:
+                        with self.assertRaises(exc_cls) as ctx:
+                            client.register_anonymous_device(
+                                device_uuid=dev_uuid,
+                                device_info=device_info,
+                                cloud_api_url="https://uzhgqasjjncnyqxypdvt.supabase.co",
+                            )
+                        self.assertEqual(
+                            captured_headers[0].get("apikey"),
+                            "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                        )
+                        exc = ctx.exception
+                        self.assertEqual(getattr(exc, "stage", None), expected_stage)
+                        self.assertEqual(getattr(exc, "http_status", None), expected_status)
+                        self.assertEqual(getattr(exc, "supabase_error_code", None), expected_code)
+                        formatted = format_cloud_exception(exc)
+                        self.assertNotIn("sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ", formatted)
+                        self.assertNotIn("fxt_dev_should_not_leak", formatted)
+                    finally:
+                        client.close()
+
+            # Redaction helper checks
+            safe_body = redact_response_body(
+                {
+                    "device_token": "fxt_dev_secret_123",
+                    "claim_token": "fxt_claim_secret_456",
+                    "authorization": "Bearer eyJhbGci.123.abc",
+                    "apikey": "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                    "password": "my-secret-password",
+                    "code": "NOT_FOUND",
+                }
+            )
+            self.assertIn("NOT_FOUND", safe_body)
+            for forbidden in (
+                "fxt_dev_secret_123",
+                "fxt_claim_secret_456",
+                "eyJhbGci",
+                "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                "my-secret-password",
+            ):
+                self.assertNotIn(forbidden, safe_body)
+
+    def test_14_startup_registration_failure_reports_specific_cause_without_generic_runtime_error(self) -> None:
+        import io
+        import os
+        from unittest.mock import patch
+
+        agent_logger = logging.getLogger("fixit.agent")
+        prev_handlers = list(agent_logger.handlers)
+        prev_level = agent_logger.level
+        prev_propagate = agent_logger.propagate
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                stderr_buf = io.StringIO()
+                stdout_buf = io.StringIO()
+
+                def missing_fn_transport(
+                    _self: CloudSyncClient,
+                    url: str,
+                    method: str,
+                    headers: dict[str, str],
+                    body: dict | None,
+                    *,
+                    operation: str,
+                    timeout: float | None = None,
+                ) -> tuple[int, dict, dict[str, str]]:
+                    self.assertIn("agent-register-anonymous-device", url)
+                    self.assertEqual(method, "POST")
+                    self.assertIn("apikey", headers)
+                    return (
+                        404,
+                        {"code": "NOT_FOUND", "message": "Requested function was not found"},
+                        {"sb-error-code": "NOT_FOUND"},
+                    )
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"HOME": tmp_dir, "USERPROFILE": tmp_dir, "LOCALAPPDATA": tmp_dir},
+                        clear=False,
+                    ),
+                    patch("agent.credentials._win_read_generic_credential", return_value=None),
+                    patch("agent.credentials._win_write_generic_credential", return_value=False),
+                    patch("agent.credentials._win_delete_generic_credential", return_value=False),
+                    patch.object(CloudSyncClient, "_request_with_meta", missing_fn_transport),
+                    patch("agent.main.run_worker_loop", return_value=0),
+                    patch("sys.stdout", stdout_buf),
+                    patch("sys.stderr", stderr_buf),
+                ):
+                    code = agent_main(["--no-pause", "--no-browser"])
+
+                self.assertEqual(code, 0)
+                stderr_text = stderr_buf.getvalue()
+                self.assertNotIn("(RuntimeError)", stderr_text)
+                self.assertIn("CloudEdgeFunctionError", stderr_text)
+                self.assertIn("stage=edge_function_execution", stderr_text)
+                self.assertIn("http=404", stderr_text)
+                self.assertIn("code=NOT_FOUND", stderr_text)
+                self.assertIn("/functions/v1/agent-register-anonymous-device", stderr_text)
+                self.assertNotIn("sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ", stderr_text)
+
+                store = LocalDiagnosisStore(
+                    Path(tmp_dir) / "FixItDiagnosticAgent" / "agent_sync.db"
+                    if os.name == "nt"
+                    else Path(tmp_dir) / ".fixit-agent" / "agent_sync.db"
+                )
+                self.assertEqual(store.get_sync_summary()["unsynced_total"], 1)
+
+                log_file = (
+                    Path(tmp_dir) / "FixItDiagnosticAgent" / "agent.log"
+                    if os.name == "nt"
+                    else Path(tmp_dir) / ".fixit-agent" / "agent.log"
+                )
+                log_text = log_file.read_text(encoding="utf-8")
+                self.assertIn("NOT_FOUND", log_text)
+                self.assertNotIn("sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ", log_text)
+        finally:
+            for handler in list(agent_logger.handlers):
+                handler.close()
+                agent_logger.removeHandler(handler)
+            for handler in prev_handlers:
+                agent_logger.addHandler(handler)
+            agent_logger.setLevel(prev_level)
+            agent_logger.propagate = prev_propagate
+
+    def test_15_registration_retry_recovery_no_duplicates_and_no_reupload_after_sync(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = LocalDiagnosisStore(tmp_path / "retry_recovery.db")
+            creds = AgentCredentialStore(storage_path=tmp_path / "creds.json", use_windows_keyring=False)
+            snap = self._sample_telemetry()
+            diag = run_local_diagnosis(snap, consent_granted=True)
+            store.save_diagnosis(diag)
+
+            counters = {"reg": 0, "submit": 0}
+            seen_apikeys: list[str] = []
+
+            def recovery_transport(
+                url: str,
+                _method: str,
+                headers: dict[str, str],
+                _body: dict | None,
+                _timeout: float,
+            ) -> tuple[int, dict]:
+                endpoint = url.rsplit("/", 1)[-1]
+                seen_apikeys.append(headers.get("apikey", ""))
+                if endpoint == "agent-register-anonymous-device":
+                    counters["reg"] += 1
+                    if counters["reg"] == 1:
+                        return 500, {"detail": "Temporary upstream error"}
+                    return 201, {
+                        "device_id": "dev-recover-1",
+                        "device_token": "fxt_dev_recover_token_1",
+                        "credential_version": 1,
+                        "claim_status": "unclaimed",
+                        "device_name": "Recovered PC",
+                    }
+                if endpoint == "agent-heartbeat":
+                    return 200, {"ok": True, "claim_status": "unclaimed"}
+                if endpoint == "agent-submit-result":
+                    counters["submit"] += 1
+                    return 201, {"synced": True, "synced_at": "2026-12-11T10:00:00+00:00"}
+                if endpoint == "agent-poll-jobs":
+                    return 200, {"job": None, "poll_interval_seconds": 2.0}
+                if endpoint == "agent-disconnect":
+                    return 200, {"disconnected": True, "revoked": False}
+                return 404, {"detail": "Unknown"}
+
+            client = CloudSyncClient(
+                store=store,
+                credential_store=creds,
+                transport=recovery_transport,
+                supabase_publishable_key="sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+            )
+            self.addCleanup(client.close)
+
+            with patch("agent.main.compute_poll_backoff", return_value=0.01):
+                code = run_worker_loop(
+                    collector=HardwareCollector(min_interval_seconds=0.1),
+                    local_store=store,
+                    sync_client=client,
+                    device_info=extract_safe_device_info(snap),
+                    poll_interval_seconds=2.0,
+                    heartbeat_interval_seconds=20.0,
+                    stop_event=threading.Event(),
+                    logger=logging.getLogger("test.agent.recovery"),
+                    max_iterations=3,
+                    initial_telemetry=snap,
+                    no_browser=True,
+                    pending_device_uuid="33333333-4444-4555-8666-777777777777",
+                    pending_cloud_url="https://uzhgqasjjncnyqxypdvt.supabase.co",
+                    device_name="Recovered PC",
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(counters["reg"], 2)
+            self.assertEqual(counters["submit"], 1)
+            self.assertEqual(store.get_sync_summary()["synced"], 1)
+            self.assertEqual(store.get_sync_summary()["unsynced_total"], 0)
+            self.assertTrue(all(k == "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ" for k in seen_apikeys))
+
+            # Subsequent flush must NOT re-upload already synced diagnoses
+            extra_flush = client.flush_pending(limit=10, force_retry_failed=True)
+            self.assertEqual(extra_flush["attempted"], 0)
+            self.assertEqual(counters["submit"], 1)
 
 
 if __name__ == "__main__":

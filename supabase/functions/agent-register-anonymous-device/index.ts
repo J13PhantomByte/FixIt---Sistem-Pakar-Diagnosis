@@ -64,7 +64,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
     .maybeSingle();
 
   if (lookupError) {
-    return jsonError(500, 'Gagal memeriksa identitas perangkat di basis data cloud.', corsHeaders);
+    return jsonResponse(
+      {
+        detail: 'Gagal memeriksa identitas perangkat di basis data cloud.',
+        code: 'DB_DEVICE_LOOKUP_FAILED',
+        pg_code: lookupError.code ?? null,
+        stage: 'database',
+      },
+      500,
+      corsHeaders,
+    );
   }
 
   if (existingDevice) {
@@ -121,7 +130,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
         corsHeaders,
       );
     }
-    return jsonError(500, 'Gagal mendaftarkan perangkat baru di basis data cloud.', corsHeaders);
+    return jsonResponse(
+      {
+        detail: 'Gagal mendaftarkan perangkat baru di basis data cloud.',
+        code: 'DB_DEVICE_INSERT_FAILED',
+        pg_code: insertError?.code ?? null,
+        stage: 'database',
+      },
+      500,
+      corsHeaders,
+    );
   }
 
   const {error: credErr} = await serviceClient.from('device_credentials').insert({
@@ -132,7 +150,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (credErr) {
     await serviceClient.from('devices').delete().eq('id', createdDevice.id);
-    return jsonError(500, 'Gagal menerbitkan kredensial perangkat di basis data cloud.', corsHeaders);
+    return jsonResponse(
+      {
+        detail: 'Gagal menerbitkan kredensial perangkat di basis data cloud.',
+        code: 'DB_CREDENTIAL_INSERT_FAILED',
+        pg_code: credErr.code ?? null,
+        stage: 'database',
+      },
+      500,
+      corsHeaders,
+    );
   }
 
   let claimToken: string | null = null;

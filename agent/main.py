@@ -24,7 +24,11 @@ if not getattr(sys, "frozen", False):
 
 from agent.autostart import set_windows_autostart  # noqa: E402
 from agent.collectors.collector import HardwareCollector  # noqa: E402
-from agent.config import DEFAULT_WEB_DASHBOARD_URL, resolve_cloud_config  # noqa: E402
+from agent.config import (  # noqa: E402
+    DEFAULT_WEB_DASHBOARD_URL,
+    resolve_cloud_config,
+    validate_publishable_key,
+)
 from agent.credentials import load_or_create_device_uuid  # noqa: E402
 from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis  # noqa: E402
 from agent.local_store import LocalDiagnosisStore  # noqa: E402
@@ -32,6 +36,7 @@ from agent.sync_client import (  # noqa: E402
     CloudSyncClient,
     DeviceConflictError,
     compute_poll_backoff,
+    format_cloud_exception,
     redact_secrets,
     validate_cloud_base_url,
 )
@@ -314,7 +319,7 @@ def execute_claimed_job(
     try:
         sync_client.update_job_status(job_id, "running")
     except Exception as exc:
-        logger.warning("Gagal melaporkan status running untuk job %s: %s", job_id, type(exc).__name__)
+        logger.warning("Gagal melaporkan status running untuk job %s: %s", job_id, format_cloud_exception(exc))
 
     try:
         print("[SCAN] Collecting CPU, RAM, Disk, Battery, Network, Temperature...", flush=True)
@@ -360,7 +365,7 @@ def execute_claimed_job(
         logger.warning("Job %s tersimpan di antrean offline: %s", job_id, redact_secrets(err or "offline"))
         return False
     except Exception as exc:
-        err_msg = redact_secrets(str(exc)) or type(exc).__name__
+        err_msg = format_cloud_exception(exc)
         print(f"[ERR] Eksekusi job #{job_id} gagal: {err_msg}", file=sys.stderr, flush=True)
         logger.error("Eksekusi job %s gagal: %s", job_id, err_msg)
         try:
@@ -431,7 +436,14 @@ def run_worker_loop(
                 return 1
             except Exception as exc:
                 retry_errors += 1
-                logger.warning("Registrasi otomatis tertunda (%s): retrying.", type(exc).__name__)
+                safe_diag = format_cloud_exception(exc)
+                logger.warning("Registrasi otomatis tertunda (%s): retrying.", safe_diag)
+                if retry_errors == 1:
+                    print(
+                        f"[WARN] Percobaan ulang registrasi perangkat gagal ({safe_diag}).",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 if max_iterations is not None and retry_errors >= max_iterations:
                     return 0
                 stop_event.wait(timeout=compute_poll_backoff(retry_errors, poll_interval))
@@ -470,7 +482,7 @@ def run_worker_loop(
                     disabled=no_browser,
                 )
             except Exception as exc:
-                logger.warning("Gagal meminta token klaim awal: %s", type(exc).__name__)
+                logger.warning("Gagal meminta token klaim awal: %s", format_cloud_exception(exc))
     else:
         print(
             f"[WARN] Belum dapat terhubung ke cloud ({hb.get('detail', 'offline')}). "
@@ -545,7 +557,7 @@ def run_worker_loop(
                     logger.warning("Poll job gagal: %s", poll_res.get("detail"))
             except Exception as exc:
                 consecutive_errors += 1
-                logger.warning("Kesalahan jaringan saat poll job: %s", type(exc).__name__)
+                logger.warning("Kesalahan jaringan saat poll job: %s", format_cloud_exception(exc))
 
             wait_sec = compute_poll_backoff(consecutive_errors, poll_interval)
             if max_iterations is not None and iterations >= max_iterations:
@@ -594,6 +606,12 @@ def main(argv: list[str] | None = None) -> int:
                 url_ok = True
             except ValueError:
                 url_ok = False
+            key_ok = False
+            try:
+                validate_publishable_key(cfg["supabase_publishable_key"])
+                key_ok = True
+            except ValueError:
+                key_ok = False
             print(
                 json.dumps(
                     {
@@ -602,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
                         "supabase_url": cfg["supabase_url"],
                         "web_dashboard_url": cfg["web_dashboard_url"],
                         "has_publishable_key": bool(cfg["supabase_publishable_key"]),
+                        "publishable_key_valid": key_ok,
                         "config_source": cfg.get("config_source", "unknown"),
                         "cloud_url_valid": url_ok,
                     },
@@ -609,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
                     ensure_ascii=False,
                 )
             )
-            return 0 if (url_ok and bool(cfg["supabase_publishable_key"])) else 1
+            return 0 if (url_ok and key_ok) else 1
 
         if args.pair_cloud:
             try:
@@ -625,7 +644,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(paired, indent=2, ensure_ascii=False))
                 return 0
             except Exception as exc:
-                print(f"[ERR] Pairing cloud gagal: {redact_secrets(str(exc))}", file=sys.stderr)
+                safe_diag = format_cloud_exception(exc)
+                print(f"[ERR] Pairing cloud gagal: {safe_diag}", file=sys.stderr)
+                logger.error("Pairing cloud gagal: %s", safe_diag)
                 _pause_if_frozen_error(args.no_pause)
                 return 1
 
@@ -635,7 +656,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(rotated, indent=2, ensure_ascii=False))
                 return 0
             except Exception as exc:
-                print(f"[ERR] Rotasi kredensial gagal: {redact_secrets(str(exc))}", file=sys.stderr)
+                safe_diag = format_cloud_exception(exc)
+                print(f"[ERR] Rotasi kredensial gagal: {safe_diag}", file=sys.stderr)
+                logger.error("Rotasi kredensial gagal: %s", safe_diag)
                 return 1
 
         if args.disconnect_cloud:
@@ -654,7 +677,9 @@ def main(argv: list[str] | None = None) -> int:
                 _open_dashboard_with_claim(cfg["web_dashboard_url"], claim_info["claim_token"], logger, disabled=False)
                 return 0
             except Exception as exc:
-                print(f"[ERR] Gagal membuka dashboard dengan token klaim: {redact_secrets(str(exc))}", file=sys.stderr)
+                safe_diag = format_cloud_exception(exc)
+                print(f"[ERR] Gagal membuka dashboard dengan token klaim: {safe_diag}", file=sys.stderr)
+                logger.error("Pembuatan claim token gagal: %s", safe_diag)
                 return 1
 
         if args.sync_status:
@@ -734,8 +759,11 @@ def main(argv: list[str] | None = None) -> int:
         effective_cloud_url = cloud_url or (creds.get("cloud_api_url", "") if creds else "")
         try:
             validate_cloud_base_url(effective_cloud_url)
+            validate_publishable_key(cfg.get("supabase_publishable_key"))
         except ValueError as exc:
-            print(f"[ERR] Konfigurasi cloud tidak valid: {exc}", file=sys.stderr)
+            safe_msg = redact_secrets(str(exc))
+            print(f"[ERR] Konfigurasi cloud tidak valid: {safe_msg}", file=sys.stderr, flush=True)
+            logger.error("Validasi konfigurasi cloud gagal: %s", safe_msg)
             _pause_if_frozen_error(args.no_pause)
             return 1
         print("[OK] Cloud configuration validated.", flush=True)
@@ -782,13 +810,14 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             except Exception as exc:
                 pending_cloud_url = cloud_url
+                safe_diag = format_cloud_exception(exc)
                 print(
-                    f"[WARN] Belum dapat terhubung ke cloud ({redact_secrets(type(exc).__name__)}). "
+                    f"[WARN] Belum dapat terhubung ke cloud ({safe_diag}). "
                     "Diagnosis lokal tersimpan aman di SQLite dan registrasi akan dicoba ulang otomatis.",
                     file=sys.stderr,
                     flush=True,
                 )
-                logger.warning("Registrasi cloud awal ditunda (offline): %s", type(exc).__name__)
+                logger.warning("Registrasi cloud awal ditunda: %s", safe_diag)
         else:
             if local_store.get_sync_summary().get("unsynced_total", 0) > 0:
                 sync_report = sync_client.flush_pending(limit=10, force_retry_failed=False)
