@@ -153,14 +153,17 @@ class MockSupabaseEdgeRouter:
             return None
         return device
 
-    def _authenticate_guest(self, guest_token: str | None) -> tuple[dict[str, object], dict[str, object]] | None:
+    def _authenticate_guest(self, guest_token: str | None) -> tuple[dict[str, object], dict[str, object] | None] | None:
         if not guest_token or not guest_token.strip().startswith("fxt_guest_"):
             return None
         token_hash = self._hash_secret(guest_token.strip())
         sess = self.guest_sessions.get(token_hash)
         if not sess or sess.get("revoked_at") is not None:
             return None
-        device = self.devices.get(str(sess["device_id"]))
+        device_id = sess.get("device_id")
+        if device_id is None:
+            return sess, None
+        device = self.devices.get(str(device_id))
         if not device or device["device_status"] == "revoked":
             return None
         if device.get("user_id") is not None or device.get("claim_status") == "account_linked":
@@ -173,6 +176,7 @@ class MockSupabaseEdgeRouter:
         method: str,
         headers: dict[str, str],
         body: dict[str, object] | None,
+        _timeout: float = 15.0,
     ) -> tuple[int, dict[str, object]]:
         auth_header = headers.get("Authorization")
         user_id = (
@@ -314,11 +318,138 @@ class MockSupabaseEdgeRouter:
                 "rotated_at": "2026-12-10T08:05:00+00:00",
             }
 
+        if url.endswith("/functions/v1/create-scan") and method == "POST":
+            payload = body or {}
+            dev_id = payload.get("device_id")
+            prefer_claim = bool(payload.get("prefer_claim")) or not dev_id
+            job_id = str(uuid.uuid4())
+            category_id = payload.get("category_id")
+            symptoms = payload.get("symptom_ids") or []
+            if prefer_claim:
+                claim_token = f"fxt_claim_{secrets.token_urlsafe(24)}"
+                guest_token = f"fxt_guest_{secrets.token_urlsafe(24)}"
+                topic = f"fixit:guest:{job_id}"
+                self.guest_sessions[self._hash_secret(guest_token)] = {
+                    "id": str(uuid.uuid4()),
+                    "device_id": None,
+                    "user_id": user_id,
+                    "realtime_topic": topic,
+                    "revoked_at": None,
+                }
+                self.jobs[job_id] = {
+                    "id": job_id,
+                    "user_id": user_id,
+                    "device_id": None,
+                    "category_id": category_id,
+                    "requested_symptoms": symptoms,
+                    "status": "waiting_for_agent",
+                    "result_id": None,
+                    "guest_session_token_hash": self._hash_secret(guest_token),
+                }
+                self.device_claim_tokens[self._hash_secret(claim_token)] = {
+                    "device_id": None,
+                    "user_id": user_id,
+                    "scan_session_id": job_id,
+                    "guest_session_token_hash": self._hash_secret(guest_token),
+                    "used_at": None,
+                }
+                return 201, {
+                    "success": True,
+                    "data": {
+                        "scan_session_id": job_id,
+                        "status": "waiting_for_agent",
+                        "device_id": None,
+                        "claim_token": claim_token,
+                        "claim_uri": f"fixit://claim?token={claim_token}",
+                        "guest_session_token": None if user_id else guest_token,
+                        "realtime_topic": topic,
+                        "expires_at": "2027-01-09T08:02:00+00:00",
+                    },
+                }
+
+            target_device = self.devices.get(str(dev_id))
+            if not target_device:
+                return 404, {"success": False, "error": {"code": "DEVICE_NOT_FOUND", "message": "Perangkat tidak ditemukan."}}
+            self.jobs[job_id] = {
+                "id": job_id,
+                "user_id": user_id,
+                "device_id": dev_id,
+                "category_id": category_id,
+                "requested_symptoms": symptoms,
+                "status": "pending",
+                "result_id": None,
+            }
+            return 201, {
+                "success": True,
+                "data": {
+                    "scan_session_id": job_id,
+                    "status": "pending",
+                    "device_id": dev_id,
+                    "expires_at": "2027-01-09T08:02:00+00:00",
+                },
+            }
+
         if url.endswith("/functions/v1/claim-device") and method == "POST":
-            raw_claim = str((body or {}).get("claim_token") or "").strip()
+            payload = body or {}
+            raw_claim = str(payload.get("claim_token") or "").strip()
             claim_row = self.device_claim_tokens.get(self._hash_secret(raw_claim))
             if not claim_row or claim_row["used_at"] is not None:
                 return 401, {"detail": "Token klaim tidak valid atau sudah digunakan."}
+
+            # Agent Claim Mode (website-issued claim_token -> device_uuid)
+            if payload.get("device_uuid"):
+                device_uuid = str(payload.get("device_uuid") or "").strip().lower()
+                device = next((d for d in self.devices.values() if d.get("device_uuid") == device_uuid), None)
+                owner_user_id = claim_row.get("user_id")
+                claim_status = "account_linked" if owner_user_id else "guest_claimed"
+                if device is None:
+                    device_id = str(uuid.uuid4())
+                    device = {
+                        "id": device_id,
+                        "user_id": owner_user_id,
+                        "device_uuid": device_uuid,
+                        "device_name": payload.get("device_name") or "FixIt Windows PC",
+                        "operating_system": "Windows 11",
+                        "hostname": "FIXIT-PC",
+                        "device_status": "active",
+                        "claim_status": claim_status,
+                        "is_online": True,
+                    }
+                    self.devices[device_id] = device
+                else:
+                    device["claim_status"] = claim_status
+                    if owner_user_id:
+                        device["user_id"] = owner_user_id
+                device_token = f"fxt_dev_{secrets.token_urlsafe(24)}"
+                self.device_credentials[self._hash_secret(device_token)] = {
+                    "device_id": device["id"],
+                    "credential_version": 1,
+                    "revoked_at": None,
+                }
+                claim_row["used_at"] = "2026-12-11T08:02:00+00:00"
+                scan_session_id = claim_row.get("scan_session_id")
+                gs_hash = claim_row.get("guest_session_token_hash")
+                if isinstance(gs_hash, str) and gs_hash in self.guest_sessions:
+                    self.guest_sessions[gs_hash]["device_id"] = device["id"]
+                scan_job = None
+                if isinstance(scan_session_id, str) and scan_session_id in self.jobs:
+                    self.jobs[scan_session_id]["device_id"] = device["id"]
+                    self.jobs[scan_session_id]["status"] = "claimed"
+                    scan_job = dict(self.jobs[scan_session_id])
+                return 200, {
+                    "success": True,
+                    "data": {
+                        "mode": "agent_claimed",
+                        "device_id": device["id"],
+                        "device_token": device_token,
+                        "credential_version": 1,
+                        "device_name": device["device_name"],
+                        "claim_status": claim_status,
+                        "scan_session_id": scan_session_id,
+                        "scan_job": scan_job,
+                    },
+                }
+
             device = self.devices.get(str(claim_row["device_id"]))
             if not device or device["device_status"] == "revoked":
                 return 404, {"detail": "Perangkat tidak ditemukan."}
@@ -497,13 +628,118 @@ class MockSupabaseEdgeRouter:
             if not job or job["device_id"] != device["id"]:
                 return 404, {"detail": "Job tidak ditemukan."}
             next_status = str(payload.get("status") or "")
-            if next_status not in {"running", "failed"}:
+            if next_status not in {"collecting", "uploading", "processing", "running", "failed"}:
                 return 400, {"detail": "Transisi status tidak valid."}
             job["status"] = next_status
             if next_status == "failed":
                 job["error_code"] = payload.get("error_code")
                 job["error_message"] = payload.get("error_message")
             return 200, {"updated": True, "job": dict(job)}
+
+        if url.endswith("/functions/v1/submit-telemetry") and method == "POST":
+            device = self._authenticate_device(auth_header)
+            if not device:
+                return 401, {"success": False, "error": {"code": "UNAUTHORIZED", "message": "Token perangkat tidak valid."}}
+            payload = body or {}
+            if payload.get("consent_granted") is not True:
+                return 400, {"success": False, "error": {"code": "CONSENT_REQUIRED", "message": "Persetujuan wajib diberikan."}}
+            telemetry = payload.get("telemetry")
+            if not isinstance(telemetry, dict):
+                return 422, {"success": False, "error": {"code": "INVALID_TELEMETRY", "message": "Data telemetry tidak valid."}}
+            idem = headers.get("X-Idempotency-Key") or str(payload.get("idempotency_key") or uuid.uuid4())
+            key = (str(device["id"]), idem)
+            if key in self.idempotency_index:
+                existing_id = self.idempotency_index[key]
+                return 200, {
+                    "success": True,
+                    "data": {
+                        "report_id": existing_id,
+                        "duplicate": True,
+                        "synced_at": "2026-12-11T08:02:00+00:00",
+                        "risk_level": self.diagnoses[existing_id].get("risk_level", "unknown"),
+                        "matched_rules": self.diagnoses[existing_id].get("matched_rules", []),
+                    },
+                }
+
+            from backend.app.engine.telemetry_mapper import diagnose_from_telemetry
+            report = diagnose_from_telemetry(telemetry)
+            diag_id = str(payload.get("diagnosis_id") or report["diagnosis_id"])
+            matched_rules = report.get("matched_rules", [])
+            full_high_count = sum(
+                1 for r in matched_rules if r.get("match_type") == "full" and r.get("severity") == "tinggi"
+            )
+            crit_ev_count = sum(1 for e in report.get("evidence", []) if e.get("status") == "critical")
+            if full_high_count >= 2 or (full_high_count >= 1 and crit_ev_count >= 1):
+                risk_level = "kritis"
+            elif any(r.get("severity") == "tinggi" for r in matched_rules) or crit_ev_count >= 1:
+                risk_level = "tinggi"
+            elif matched_rules:
+                risk_level = "sedang"
+            else:
+                risk_level = "rendah"
+            scan_session_id = payload.get("scan_session_id")
+            if isinstance(scan_session_id, str) and scan_session_id in self.jobs:
+                job = self.jobs[scan_session_id]
+                if job["device_id"] != device["id"]:
+                    return 403, {"success": False, "error": {"code": "JOB_FORBIDDEN", "message": "Job bukan milik perangkat ini."}}
+                job["status"] = "completed"
+                job["result_id"] = diag_id
+
+            self.idempotency_index[key] = diag_id
+            self.diagnoses[diag_id] = {
+                "id": diag_id,
+                "diagnosis_id": diag_id,
+                "user_id": device["user_id"],
+                "device_id": device["id"],
+                "job_id": scan_session_id,
+                "source_type": "telemetry",
+                "status": report["status"],
+                "risk_level": risk_level,
+                "engine_version": "2.0.0-edge",
+                "engine_source": "edge_function",
+                "knowledge_base_version": KNOWLEDGE_BASE_VERSION,
+                "collected_facts": report.get("collected_facts", []),
+                "matched_rules": matched_rules,
+                "top_conclusion": matched_rules[0]["title"] if matched_rules else None,
+            }
+            return 201, {
+                "success": True,
+                "data": {
+                    "report_id": diag_id,
+                    "scan_session_id": scan_session_id,
+                    "duplicate": False,
+                    "risk_level": risk_level,
+                    "matched_rules": matched_rules,
+                    "synced_at": "2026-12-11T08:02:00+00:00",
+                },
+            }
+
+        if url.endswith("/functions/v1/get-scan-status") and method == "POST":
+            scan_id = str((body or {}).get("scan_session_id") or "")
+            job = self.jobs.get(scan_id)
+            if not job:
+                return 404, {"success": False, "error": {"code": "SCAN_NOT_FOUND", "message": "Sesi scan tidak ditemukan."}}
+            guest_tok = headers.get("X-Guest-Session")
+            authorized = False
+            if user_id and job.get("user_id") == user_id:
+                authorized = True
+            elif guest_tok:
+                tok_hash = self._hash_secret(guest_tok.strip())
+                if job.get("guest_session_token_hash") == tok_hash and tok_hash in self.guest_sessions:
+                    authorized = True
+            if not authorized:
+                return 403, {"success": False, "error": {"code": "SCAN_FORBIDDEN", "message": "Akses ke status pemindaian ditolak."}}
+            device = self.devices.get(str(job["device_id"])) if job.get("device_id") else None
+            report = self.diagnoses.get(str(job["result_id"])) if job.get("result_id") else None
+            return 200, {
+                "success": True,
+                "data": {
+                    "scan_session": dict(job),
+                    "device": dict(device) if device else None,
+                    "report": dict(report) if report else None,
+                    "server_time": "2026-12-11T08:02:05+00:00",
+                },
+            }
 
         if url.endswith("/functions/v1/agent-submit-result") and method == "POST":
             device = self._authenticate_device(auth_header)
@@ -1036,6 +1272,96 @@ class TestLocalDiagnosisAndSupabaseSync(unittest.TestCase):
         self.assertEqual(deny_b_code, 403)
         allow_a_code, _ = edge_router.create_diagnosis_job("user-a-token", device_id=device_id)
         self.assertEqual(allow_a_code, 201)
+
+    def test_07_option_a_website_create_scan_claim_uri_telemetry_and_status_e2e(self) -> None:
+        """Alur penuh Option A: create-scan -> claim-device -> submit-telemetry -> get-scan-status + ownership check."""
+        edge_router = MockSupabaseEdgeRouter()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = LocalDiagnosisStore(tmp_path / "opt_a_e2e.db")
+            cred_store = AgentCredentialStore(storage_path=tmp_path / "opt_a_creds.json", use_windows_keyring=False)
+            sync_client = CloudSyncClient(
+                store=store,
+                credential_store=cred_store,
+                transport=edge_router.handle_http,
+                supabase_publishable_key="sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+            )
+            self.addCleanup(sync_client.close)
+
+            # 1. Website tamu membuat scan session waiting_for_agent
+            create_code, create_body = edge_router.handle_http(
+                "https://demo-project.supabase.co/functions/v1/create-scan",
+                "POST",
+                {},
+                {"prefer_claim": True, "category_id": "suhu_daya", "symptom_ids": ["G08"]},
+            )
+            self.assertEqual(create_code, 201)
+            scan_data = create_body["data"]
+            scan_id = str(scan_data["scan_session_id"])
+            claim_token = str(scan_data["claim_token"])
+            guest_token = str(scan_data["guest_session_token"])
+            self.assertEqual(scan_data["status"], "waiting_for_agent")
+            self.assertTrue(str(scan_data["claim_uri"]).startswith("fixit://claim?token=fxt_claim_"))
+
+            # 2. Agent menukarkan token dari URI fixit://claim?token=...
+            telemetry = _sample_high_temp_ram_telemetry()
+            device_info = extract_safe_device_info(telemetry)
+            claim_res = sync_client.claim_device_with_token(
+                claim_token=claim_token,
+                device_uuid="88888888-1111-4222-8333-444444444444",
+                device_info=device_info,
+                cloud_api_url="https://demo-project.supabase.co",
+            )
+            self.assertTrue(claim_res["claimed"])
+            self.assertEqual(claim_res["scan_session_id"], scan_id)
+
+            # 3. Agent melaporkan transisi collecting -> uploading lalu mengirim telemetry ke Edge Engine
+            self.assertTrue(sync_client.update_job_status(scan_id, "collecting"))
+            self.assertTrue(sync_client.update_job_status(scan_id, "uploading"))
+            idem_key = f"idem-{scan_id}"
+            submit_res = sync_client.submit_telemetry(
+                telemetry,
+                scan_session_id=scan_id,
+                user_symptoms=["G08"],
+                category_id="suhu_daya",
+                idempotency_key=idem_key,
+                consent_granted=True,
+            )
+            self.assertEqual(submit_res["risk_level"], "kritis")
+            report_id = str(submit_res["report_id"])
+
+            # Retry dengan idempotency key yang sama mengembalikan report yang sama tanpa duplikasi
+            dup_res = sync_client.submit_telemetry(
+                telemetry,
+                scan_session_id=scan_id,
+                user_symptoms=["G08"],
+                category_id="suhu_daya",
+                idempotency_key=idem_key,
+                consent_granted=True,
+            )
+            self.assertEqual(dup_res["report_id"], report_id)
+            self.assertTrue(dup_res["duplicate"])
+
+            # 4. Website membaca status scan (hanya pemilik guest session yang diizinkan)
+            status_code, status_body = edge_router.handle_http(
+                "https://demo-project.supabase.co/functions/v1/get-scan-status",
+                "POST",
+                {"X-Guest-Session": guest_token},
+                {"scan_session_id": scan_id},
+            )
+            self.assertEqual(status_code, 200)
+            status_data = status_body["data"]
+            self.assertEqual(status_data["scan_session"]["status"], "completed")
+            self.assertEqual(status_data["report"]["id"], report_id)
+            self.assertEqual(status_data["report"]["engine_source"], "edge_function")
+
+            deny_code, _ = edge_router.handle_http(
+                "https://demo-project.supabase.co/functions/v1/get-scan-status",
+                "POST",
+                {"X-Guest-Session": "fxt_guest_unauthorized_other"},
+                {"scan_session_id": scan_id},
+            )
+            self.assertEqual(deny_code, 403)
 
 
 if __name__ == "__main__":

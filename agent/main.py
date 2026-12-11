@@ -9,11 +9,14 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import platform
+import re
 import signal
 import sys
 import threading
 import time
 from typing import Any
+from urllib.parse import parse_qs, urlparse
+import uuid
 import webbrowser
 
 # Pastikan root repositori ada di sys.path saat dijalankan langsung (`python agent/main.py`)
@@ -139,6 +142,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--open-dashboard",
         action="store_true",
         help="Buat token klaim sementara (bila belum tertaut) dan buka dashboard FixIt di browser.",
+    )
+    parser.add_argument(
+        "--claim",
+        type=str,
+        default=None,
+        help="Tautkan perangkat dan jalankan scan menggunakan token klaim dari website (fxt_claim_...).",
+    )
+    parser.add_argument(
+        "--claim-uri",
+        type=str,
+        default=None,
+        help="Tangani deep-link URI fixit://claim?token=... dari browser untuk klaim dan scan telemetry.",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Tetap jalankan worker loop cloud setelah menyelesaikan perintah --claim / --claim-uri.",
     )
     parser.add_argument(
         "--no-browser",
@@ -300,6 +320,79 @@ def _run_initial_auto_diagnosis(
     return snapshot_dict, diagnosis
 
 
+_CLAIM_TOKEN_RE = re.compile(r"^fxt_claim_[A-Za-z0-9_-]{16,140}$")
+
+
+def validate_claim_token(raw_token: str) -> str:
+    """Memvalidasi format token klaim website/agent tanpa mengeksekusi shell."""
+    cleaned = str(raw_token or "").strip()
+    if not _CLAIM_TOKEN_RE.fullmatch(cleaned):
+        raise ValueError("Format token klaim tidak valid (harus diawali fxt_claim_).")
+    return cleaned
+
+
+def parse_claim_uri(raw_uri: str) -> str:
+    """Mem-parsing URI protokol `fixit://claim?token=...` secara ketat dan aman."""
+    cleaned = str(raw_uri or "").strip()
+    if not cleaned or len(cleaned) > 512:
+        raise ValueError("URI klaim kosong atau melebihi batas panjang.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "fixit":
+        raise ValueError("Skema URI klaim harus menggunakan fixit://.")
+    if (parsed.netloc or "").lower() != "claim":
+        raise ValueError("Host URI klaim harus bernilai 'claim' (fixit://claim?token=...).")
+    if parsed.path not in {"", "/"}:
+        raise ValueError("Path URI klaim tidak diizinkan.")
+    query = parse_qs(parsed.query, keep_blank_values=False)
+    tokens = query.get("token") or []
+    if len(tokens) != 1:
+        raise ValueError("URI klaim wajib menyertakan tepat satu parameter query 'token'.")
+    return validate_claim_token(tokens[0])
+
+
+def _extract_job_symptoms_and_category(job: dict[str, Any] | None) -> tuple[list[str] | None, str | None]:
+    if not isinstance(job, dict):
+        return None, None
+    raw_symptoms = job.get("requested_symptoms")
+    symptom_ids: list[str] | None = None
+    if isinstance(raw_symptoms, list):
+        cleaned = [str(item).strip().upper() for item in raw_symptoms if isinstance(item, str) and item.strip()]
+        if cleaned:
+            symptom_ids = cleaned
+
+    raw_cat = job.get("category_id")
+    category_id = str(raw_cat).strip() if isinstance(raw_cat, str) and raw_cat.strip() else None
+    return symptom_ids, category_id
+
+
+def _build_telemetry_queue_record(
+    *,
+    telemetry: dict[str, Any],
+    device_id: str | None,
+    scan_session_id: str | None,
+    user_symptoms: list[str] | None,
+    category_id: str | None,
+    diagnosis_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    diag_id = diagnosis_id or str(uuid.uuid4())
+    idem_key = idempotency_key or str(uuid.uuid4())
+    return {
+        "record_type": "telemetry_scan",
+        "schema_version": "1.0",
+        "diagnosis_id": diag_id,
+        "idempotency_key": idem_key,
+        "device_id": device_id,
+        "scan_session_id": scan_session_id,
+        "job_id": scan_session_id,
+        "category_id": category_id,
+        "user_symptoms": list(user_symptoms or []),
+        "consent_granted": True,
+        "timestamp": str(telemetry.get("collected_at") or ""),
+        "telemetry": telemetry,
+    }
+
+
 def execute_claimed_job(
     job: dict[str, Any],
     collector: HardwareCollector,
@@ -308,7 +401,7 @@ def execute_claimed_job(
     device_id: str,
     logger: logging.Logger,
 ) -> bool:
-    """Menjalankan satu job diagnosis yang diklaim dari cloud menggunakan Forward Chaining lokal."""
+    """Menjalankan job scan Option A: kumpulkan telemetry, unggah ke Edge Engine, atau fallback aman offline."""
     job_id = str(job.get("id") or "")
     if not job_id:
         return False
@@ -317,53 +410,102 @@ def execute_claimed_job(
     logger.info("Menerima diagnosis job %s", job_id)
 
     try:
-        sync_client.update_job_status(job_id, "running")
+        sync_client.update_job_status(job_id, "collecting")
     except Exception as exc:
-        logger.warning("Gagal melaporkan status running untuk job %s: %s", job_id, format_cloud_exception(exc))
+        logger.warning("Gagal melaporkan status collecting untuk job %s: %s", job_id, format_cloud_exception(exc))
 
     try:
         print("[SCAN] Collecting CPU, RAM, Disk, Battery, Network, Temperature...", flush=True)
         snapshot = collector.collect(force_refresh=True)
+        telemetry_dict = snapshot.to_dict()
+        symptom_ids, category_id = _extract_job_symptoms_and_category(job)
 
-        raw_symptoms = job.get("requested_symptoms")
-        symptom_ids: list[str] | None = None
-        if isinstance(raw_symptoms, list):
-            cleaned = [str(item).strip().upper() for item in raw_symptoms if isinstance(item, str) and item.strip()]
-            if cleaned:
-                symptom_ids = cleaned
+        try:
+            sync_client.update_job_status(job_id, "uploading")
+        except Exception as exc:
+            logger.warning("Gagal melaporkan status uploading untuk job %s: %s", job_id, format_cloud_exception(exc))
 
-        raw_cat = job.get("category_id")
-        category_id = str(raw_cat).strip() if isinstance(raw_cat, str) and raw_cat.strip() else None
-
-        print("[ENGINE] Running Forward Chaining...", flush=True)
-        diagnosis = run_local_diagnosis(
-            telemetry=snapshot.to_dict(),
-            user_symptom_ids=symptom_ids,
-            category_id=category_id,
+        telemetry_record = _build_telemetry_queue_record(
+            telemetry=telemetry_dict,
             device_id=device_id,
-            job_id=job_id,
-            consent_granted=True,
+            scan_session_id=job_id,
+            user_symptoms=symptom_ids,
+            category_id=category_id,
         )
-        matched_count = len(diagnosis.get("matched_rules") or [])
-        top_title = diagnosis.get("top_conclusion") or "Tidak ada aturan cocok"
-        print(f"[OK] Diagnosis completed -> {matched_count} rule(s) matched ({top_title})", flush=True)
+        diag_id = telemetry_record["diagnosis_id"]
+        idem_key = telemetry_record["idempotency_key"]
 
-        saved = local_store.save_diagnosis(diagnosis)
-        print("[SYNC] Uploading result to cloud...", flush=True)
-        ok, err = sync_client.sync_record(saved)
-        if ok:
-            print("[OK] Synced successfully!", flush=True)
-            logger.info("Job %s selesai dan tersinkronisasi.", job_id)
+        print("[SYNC] Uploading telemetry to FixIt Cloud Edge Engine...", flush=True)
+        try:
+            res = sync_client.submit_telemetry(
+                telemetry_dict,
+                scan_session_id=job_id,
+                user_symptoms=symptom_ids,
+                category_id=category_id,
+                idempotency_key=idem_key,
+                diagnosis_id=diag_id,
+                consent_granted=True,
+            )
+            local_store.save_diagnosis(telemetry_record)
+            local_store.mark_synced(diag_id, server_synced_at=res.get("synced_at"))
+            matched_rules = res.get("matched_rules") if isinstance(res.get("matched_rules"), list) else []
+            risk_level = res.get("risk_level") or "unknown"
+            print(
+                f"[OK] Cloud diagnosis completed -> {len(matched_rules)} rule(s) matched (risk: {risk_level})",
+                flush=True,
+            )
+            logger.info("Job %s selesai diproses Edge Engine (%d rules).", job_id, len(matched_rules))
             return True
+        except Exception as submit_exc:
+            # Backward compatibility bila backend belum mendeploy submit-telemetry (HTTP 404 NOT_FOUND)
+            if getattr(submit_exc, "http_status", None) == 404:
+                logger.info("Endpoint submit-telemetry tidak tersedia (404), menjalankan fallback agent-submit-result.")
+                try:
+                    sync_client.update_job_status(job_id, "running")
+                except Exception:
+                    pass
+                print("[ENGINE] Running Forward Chaining...", flush=True)
+                diagnosis = run_local_diagnosis(
+                    telemetry=telemetry_dict,
+                    user_symptom_ids=symptom_ids,
+                    category_id=category_id,
+                    device_id=device_id,
+                    job_id=job_id,
+                    consent_granted=True,
+                )
+                matched_count = len(diagnosis.get("matched_rules") or [])
+                top_title = diagnosis.get("top_conclusion") or "Tidak ada aturan cocok"
+                print(f"[OK] Diagnosis completed -> {matched_count} rule(s) matched ({top_title})", flush=True)
 
-        print(
-            f"[WARN] Gagal mengirim hasil ke cloud ({redact_secrets(err or 'offline')}). "
-            "Hasil disimpan aman di SQLite lokal untuk dikirim ulang otomatis.",
-            file=sys.stderr,
-            flush=True,
-        )
-        logger.warning("Job %s tersimpan di antrean offline: %s", job_id, redact_secrets(err or "offline"))
-        return False
+                saved = local_store.save_diagnosis(diagnosis)
+                print("[SYNC] Uploading result to cloud...", flush=True)
+                ok, err = sync_client.sync_record(saved)
+                if ok:
+                    print("[OK] Synced successfully!", flush=True)
+                    logger.info("Job %s selesai dan tersinkronisasi via fallback.", job_id)
+                    return True
+
+                err_str = redact_secrets(err or "offline")
+                print(
+                    f"[WARN] Gagal mengirim hasil ke cloud ({err_str}). "
+                    "Hasil disimpan aman di SQLite lokal untuk dikirim ulang otomatis.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                logger.warning("Job %s tersimpan di antrean offline: %s", job_id, err_str)
+                return False
+
+            safe_err = format_cloud_exception(submit_exc)
+            local_store.save_diagnosis(telemetry_record)
+            local_store.mark_failed(diag_id, safe_err)
+            print(
+                f"[WARN] Gagal mengirim telemetry ke cloud ({safe_err}). "
+                "Telemetry disimpan aman di SQLite lokal untuk dikirim ulang otomatis.",
+                file=sys.stderr,
+                flush=True,
+            )
+            logger.warning("Job %s telemetry tersimpan di antrean offline: %s", job_id, safe_err)
+            return False
     except Exception as exc:
         err_msg = format_cloud_exception(exc)
         print(f"[ERR] Eksekusi job #{job_id} gagal: {err_msg}", file=sys.stderr, flush=True)
@@ -681,6 +823,135 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[ERR] Gagal membuka dashboard dengan token klaim: {safe_diag}", file=sys.stderr)
                 logger.error("Pembuatan claim token gagal: %s", safe_diag)
                 return 1
+
+        if args.claim_uri or args.claim:
+            try:
+                claim_token = parse_claim_uri(args.claim_uri) if args.claim_uri else validate_claim_token(args.claim)
+                cfg = resolve_cloud_config(args.cloud_url)
+                validate_cloud_base_url(cfg["supabase_url"])
+                validate_publishable_key(cfg.get("supabase_publishable_key"))
+            except ValueError as exc:
+                safe_err = redact_secrets(str(exc))
+                print(f"[ERR] Konfigurasi atau token klaim tidak valid: {safe_err}", file=sys.stderr)
+                logger.error("Validasi --claim/--claim-uri gagal: %s", safe_err)
+                _pause_if_frozen_error(args.no_pause)
+                return 1
+
+            device_uuid = load_or_create_device_uuid()
+            device_info = _collect_lightweight_device_info(collector)
+            _print_startup_header(device_info, device_uuid=device_uuid)
+            print("[CLAIM] Menautkan perangkat dengan sesi scan website FixIt...", flush=True)
+            try:
+                claim_res = sync_client.claim_device_with_token(
+                    claim_token=claim_token,
+                    device_uuid=device_uuid,
+                    device_info=device_info,
+                    cloud_api_url=cfg["supabase_url"],
+                    device_name=args.device_name,
+                )
+            except Exception as exc:
+                safe_diag = format_cloud_exception(exc)
+                print(f"[ERR] Klaim perangkat via token website gagal: {safe_diag}", file=sys.stderr)
+                logger.error("Klaim token website gagal: %s", safe_diag)
+                _pause_if_frozen_error(args.no_pause)
+                return 1
+
+            print(
+                f"[OK] Perangkat '{claim_res['device_name']}' berhasil ditautkan ({claim_res['claim_status']}).",
+                flush=True,
+            )
+
+            scan_job = claim_res.get("scan_job") if isinstance(claim_res.get("scan_job"), dict) else None
+            scan_session_id = (
+                str(claim_res.get("scan_session_id") or (scan_job.get("id") if scan_job else "") or "").strip()
+                or None
+            )
+            telemetry_result: dict[str, Any] | None = None
+            queued_offline = False
+
+            if scan_session_id or args.diagnose_now:
+                if scan_session_id:
+                    sync_client.update_job_status(scan_session_id, "collecting")
+                print("[SCAN] Mengumpulkan telemetri hardware read-only...", flush=True)
+                snapshot = collector.collect(force_refresh=True)
+                telemetry_dict = snapshot.to_dict()
+                symptom_ids, category_id = _extract_job_symptoms_and_category(scan_job)
+
+                if scan_session_id:
+                    sync_client.update_job_status(scan_session_id, "uploading")
+
+                telemetry_record = _build_telemetry_queue_record(
+                    telemetry=telemetry_dict,
+                    device_id=claim_res["device_id"],
+                    scan_session_id=scan_session_id,
+                    user_symptoms=symptom_ids,
+                    category_id=category_id,
+                )
+                diag_id = telemetry_record["diagnosis_id"]
+                idem_key = telemetry_record["idempotency_key"]
+
+                try:
+                    print("[SYNC] Mengirim telemetri ke FixIt Cloud Edge Engine...", flush=True)
+                    telemetry_result = sync_client.submit_telemetry(
+                        telemetry_dict,
+                        scan_session_id=scan_session_id,
+                        user_symptoms=symptom_ids,
+                        category_id=category_id,
+                        idempotency_key=idem_key,
+                        diagnosis_id=diag_id,
+                        consent_granted=True,
+                    )
+                    local_store.save_diagnosis(telemetry_record)
+                    local_store.mark_synced(diag_id, server_synced_at=telemetry_result.get("synced_at"))
+                    print(
+                        f"[OK] Diagnosis cloud selesai (risk: {telemetry_result.get('risk_level', 'unknown')}).",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    safe_diag = format_cloud_exception(exc)
+                    local_store.save_diagnosis(telemetry_record)
+                    local_store.mark_failed(diag_id, safe_diag)
+                    queued_offline = True
+                    print(
+                        f"[WARN] Pengiriman telemetry tertunda ({safe_diag}); tersimpan aman di antrean SQLite.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    logger.warning("Upload telemetry pasca-klaim tertunda: %s", safe_diag)
+
+            print(
+                json.dumps(
+                    {
+                        "claimed": True,
+                        "mode": claim_res.get("mode"),
+                        "device_id": claim_res.get("device_id"),
+                        "device_name": claim_res.get("device_name"),
+                        "claim_status": claim_res.get("claim_status"),
+                        "scan_session_id": scan_session_id,
+                        "queued_offline": queued_offline,
+                        "report_id": telemetry_result.get("report_id") if telemetry_result else None,
+                        "risk_level": telemetry_result.get("risk_level") if telemetry_result else None,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            if not args.watch:
+                return 0
+
+            stop_event = threading.Event()
+            return run_worker_loop(
+                collector=collector,
+                local_store=local_store,
+                sync_client=sync_client,
+                device_info=device_info,
+                poll_interval_seconds=args.poll_interval,
+                heartbeat_interval_seconds=args.heartbeat_interval,
+                stop_event=stop_event,
+                logger=logger,
+                web_url=cfg["web_dashboard_url"],
+                no_browser=True,
+            )
 
         if args.sync_status:
             creds = sync_client.get_paired_credentials()

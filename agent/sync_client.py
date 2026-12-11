@@ -15,6 +15,7 @@ from typing import Any, Callable
 import urllib.error
 from urllib.parse import urlparse
 import urllib.request
+import uuid
 
 from agent.config import (
     DEFAULT_WEB_DASHBOARD_URL,
@@ -353,17 +354,20 @@ def _classify_http_error(
     resp_body: dict[str, Any],
     resp_headers: dict[str, str],
 ) -> CloudSyncError:
+    nested_err = resp_body.get("error") if isinstance(resp_body.get("error"), dict) else {}
     supabase_code_raw = (
         resp_headers.get("sb-error-code")
+        or nested_err.get("code")
         or resp_body.get("code")
         or resp_body.get("pg_code")
         or resp_body.get("error_code")
-        or resp_body.get("error")
+        or (resp_body.get("error") if isinstance(resp_body.get("error"), str) else "")
         or ""
     )
     supabase_code = redact_secrets(str(supabase_code_raw).strip()) or None
     raw_detail = (
-        resp_body.get("detail")
+        nested_err.get("message")
+        or resp_body.get("detail")
         or resp_body.get("message")
         or resp_body.get("error_description")
         or resp_body.get("hint")
@@ -670,11 +674,13 @@ class CloudSyncClient:
         *,
         operation: str = "device_request",
         require_publishable_key: bool = False,
+        correlation_id: str | None = None,
     ) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Authorization": f"Bearer {creds['device_token']}",
+            "X-Correlation-Id": correlation_id or f"agt_{uuid.uuid4().hex[:12]}",
             **self._publishable_headers(operation=operation, required=require_publishable_key),
         }
         if idempotency_key:
@@ -862,6 +868,105 @@ class CloudSyncClient:
             "credential_backend": backend_used,
             "poll_interval_seconds": float(resp_body.get("poll_interval_seconds") or 2.5),
             "heartbeat_interval_seconds": float(resp_body.get("heartbeat_interval_seconds") or 20.0),
+        }
+
+    def claim_device_with_token(
+        self,
+        claim_token: str,
+        device_uuid: str,
+        device_info: dict[str, Any],
+        cloud_api_url: str | None = None,
+        device_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Menukarkan claim_token dari website (`fixit://claim?token=...`) via `claim-device`."""
+        operation = "claim_device_from_website"
+        clean_token = str(claim_token or "").strip()
+        if not clean_token.startswith("fxt_claim_") or len(clean_token) < 24:
+            raise ValueError("Format token klaim tidak valid.")
+
+        clean_uuid = str(device_uuid or "").strip().lower()
+        if not clean_uuid:
+            raise ValueError("device_uuid wajib tersedia sebelum klaim perangkat.")
+
+        resolved_url = (cloud_api_url or resolve_cloud_config().get("supabase_url") or "").strip()
+        edge_base = normalize_edge_functions_base_url(resolved_url)
+        payload: dict[str, Any] = {
+            "claim_token": clean_token,
+            "device_uuid": clean_uuid,
+            "device_name": device_name or device_info.get("hostname") or "FixIt Windows PC",
+            "device_info": {
+                "os_family": device_info.get("os_family", "windows"),
+                "os_name": device_info.get("os_name", "Windows"),
+                "os_version": device_info.get("os_version", ""),
+                "architecture": device_info.get("architecture", "AMD64"),
+                "hostname": device_info.get("hostname", "unknown-host"),
+                "processor_name": device_info.get("processor_name") or "",
+                "agent_version": AGENT_VERSION,
+            },
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Correlation-Id": f"agt_{uuid.uuid4().hex[:12]}",
+            **self._publishable_headers(operation=operation, required=True),
+        }
+        url = f"{edge_base}/claim-device"
+        status_code, resp_body, resp_headers = self._request_with_meta(
+            url,
+            "POST",
+            headers,
+            payload,
+            operation=operation,
+        )
+        if status_code not in {200, 201}:
+            err = _classify_http_error(
+                operation=operation,
+                endpoint=_endpoint_path(url),
+                status_code=status_code,
+                resp_body=resp_body,
+                resp_headers=resp_headers,
+            )
+            _logger.warning("Klaim token dari website gagal: %s", err.format_safe_summary())
+            raise err
+
+        data = resp_body.get("data") if isinstance(resp_body.get("data"), dict) else resp_body
+        device_id = str(data.get("device_id") or "")
+        device_token = str(data.get("device_token") or "")
+        if not device_id or not device_token:
+            raise CloudResponseSchemaError(
+                "Respons claim-device tidak menyertakan device_id atau device_token.",
+                operation=operation,
+                endpoint=_endpoint_path(url),
+                http_status=status_code,
+                safe_response_body=redact_response_body(resp_body),
+            )
+
+        claim_status = str(data.get("claim_status") or "guest_claimed")
+        backend_used = self.credential_store.save(
+            {
+                "device_id": device_id,
+                "device_uuid": clean_uuid,
+                "device_token": device_token,
+                "credential_version": int(data.get("credential_version") or 1),
+                "cloud_api_url": edge_base,
+                "device_name": data.get("device_name") or payload["device_name"],
+                "claim_status": claim_status,
+                "user_email": "",
+                "paired_at": data.get("paired_at") or "",
+            }
+        )
+        return {
+            "claimed": True,
+            "mode": data.get("mode") or "agent_claimed",
+            "device_id": device_id,
+            "device_uuid": clean_uuid,
+            "device_name": data.get("device_name") or payload["device_name"],
+            "claim_status": claim_status,
+            "credential_backend": backend_used,
+            "scan_session_id": data.get("scan_session_id"),
+            "scan_job": data.get("scan_job"),
+            "poll_interval_seconds": float(data.get("poll_interval_seconds") or 2.5),
+            "heartbeat_interval_seconds": float(data.get("heartbeat_interval_seconds") or 20.0),
         }
 
     def create_claim_token(self) -> dict[str, Any]:
@@ -1164,8 +1269,125 @@ class CloudSyncClient:
             "remote_acknowledged": remote_ack,
         }
 
+    def submit_telemetry(
+        self,
+        telemetry: dict[str, Any],
+        *,
+        scan_session_id: str | None = None,
+        user_symptoms: list[str] | None = None,
+        category_id: str | None = None,
+        idempotency_key: str | None = None,
+        diagnosis_id: str | None = None,
+        consent_granted: bool = True,
+    ) -> dict[str, Any]:
+        """Mengirim telemetry mentah (`schema_version: 1.0`) ke Edge Function `submit-telemetry`."""
+        operation = "submit_telemetry"
+        if not consent_granted:
+            raise ValueError("Persetujuan pengguna wajib diberikan sebelum mengirim telemetry.")
+
+        creds = self.get_paired_credentials()
+        if not creds:
+            raise CloudAuthenticationError(
+                "Perangkat belum terdaftar ke cloud FixIt.",
+                operation=operation,
+                endpoint="/functions/v1/submit-telemetry",
+            )
+
+        edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
+        idem = str(idempotency_key or diagnosis_id or uuid.uuid4())
+        payload: dict[str, Any] = {
+            "schema_version": "1.0",
+            "device_id": creds["device_id"],
+            "idempotency_key": idem,
+            "consent_granted": True,
+            "agent_version": AGENT_VERSION,
+            "collected_at": telemetry.get("collected_at") or "",
+            "telemetry": telemetry,
+        }
+        if scan_session_id:
+            payload["scan_session_id"] = scan_session_id
+        if category_id:
+            payload["category_id"] = category_id
+        if user_symptoms:
+            payload["user_symptoms"] = list(user_symptoms)
+        if diagnosis_id:
+            payload["diagnosis_id"] = diagnosis_id
+
+        headers = self._device_headers(
+            creds,
+            idempotency_key=idem,
+            operation=operation,
+            require_publishable_key=True,
+        )
+        url = f"{edge_base}/submit-telemetry"
+        status_code, body, resp_headers = self._request_with_meta(
+            url,
+            "POST",
+            headers,
+            payload,
+            operation=operation,
+        )
+        if status_code not in {200, 201}:
+            err = _classify_http_error(
+                operation=operation,
+                endpoint=_endpoint_path(url),
+                status_code=status_code,
+                resp_body=body,
+                resp_headers=resp_headers,
+            )
+            _logger.warning("Pengiriman telemetry ke cloud gagal: %s", err.format_safe_summary())
+            raise err
+
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        if not isinstance(data, dict) or not data.get("report_id"):
+            raise CloudResponseSchemaError(
+                "Respons submit-telemetry tidak menyertakan report_id hasil Forward Chaining.",
+                operation=operation,
+                endpoint=_endpoint_path(url),
+                http_status=status_code,
+                safe_response_body=redact_response_body(body),
+            )
+        return data
+
     def sync_record(self, record: dict[str, Any]) -> tuple[bool, str | None]:
-        """Mengirim satu hasil diagnosis lokal ke `agent-submit-result` secara idempotent."""
+        """Mengirim antrean lokal (telemetry Option A atau diagnosis lokal fallback) secara idempotent."""
+        raw_payload = dict(record["payload"])
+        is_telemetry_scan = (
+            raw_payload.get("record_type") == "telemetry_scan"
+            or (
+                isinstance(raw_payload.get("telemetry"), dict)
+                and raw_payload.get("schema_version") == "1.0"
+                and "matched_rules" not in raw_payload
+            )
+        )
+
+        if is_telemetry_scan:
+            creds = self.get_paired_credentials()
+            if not creds:
+                err = "Perangkat belum terdaftar ke cloud FixIt."
+                self.store.mark_failed(record["diagnosis_id"], err)
+                return False, err
+            try:
+                res = self.submit_telemetry(
+                    raw_payload["telemetry"],
+                    scan_session_id=raw_payload.get("scan_session_id") or raw_payload.get("job_id"),
+                    user_symptoms=raw_payload.get("user_symptoms"),
+                    category_id=raw_payload.get("category_id"),
+                    idempotency_key=str(record["idempotency_key"]),
+                    diagnosis_id=str(record["diagnosis_id"]),
+                    consent_granted=bool(raw_payload.get("consent_granted", True)),
+                )
+                self.store.mark_synced(
+                    record["diagnosis_id"],
+                    server_synced_at=res.get("synced_at"),
+                )
+                return True, None
+            except Exception as exc:
+                err_msg = format_cloud_exception(exc)
+                _logger.warning("Sinkronisasi telemetry tertunda gagal: %s", err_msg)
+                self.store.mark_failed(record["diagnosis_id"], err_msg)
+                return False, err_msg
+
         operation = "sync_diagnosis_result"
         creds = self.get_paired_credentials()
         if not creds:
@@ -1180,7 +1402,7 @@ class CloudSyncClient:
             self.store.mark_failed(record["diagnosis_id"], msg)
             return False, msg
 
-        payload = dict(record["payload"])
+        payload = raw_payload
         payload["device_id"] = creds["device_id"]
         payload["consent_granted"] = True
 

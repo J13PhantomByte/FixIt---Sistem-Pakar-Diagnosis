@@ -37,10 +37,18 @@ export function buildCorsHeaders(req: Request): {
       'Access-Control-Allow-Origin': origin,
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers':
-        'Authorization, Content-Type, X-Idempotency-Key, X-Guest-Session, apikey, x-client-info',
+        'Authorization, Content-Type, X-Idempotency-Key, X-Guest-Session, X-Correlation-Id, apikey, x-client-info',
       'Access-Control-Max-Age': '600',
     },
   };
+}
+
+export function getCorrelationId(req: Request): string {
+  const raw = (req.headers.get('x-correlation-id') ?? '').trim();
+  if (raw && /^[A-Za-z0-9_.-]{6,64}$/.test(raw)) {
+    return raw;
+  }
+  return `req_${crypto.randomUUID().slice(0, 12)}`;
 }
 
 export function jsonResponse(
@@ -63,6 +71,53 @@ export function jsonError(
   corsHeaders: Record<string, string> = {},
 ): Response {
   return jsonResponse({detail}, status, corsHeaders);
+}
+
+export function optionASuccess<T>(
+  data: T,
+  status = 200,
+  corsHeaders: Record<string, string> = {},
+  correlationId?: string,
+): Response {
+  return jsonResponse(
+    {
+      success: true,
+      data,
+      meta: {
+        schema_version: '1.0',
+        correlation_id: correlationId ?? `req_${crypto.randomUUID().slice(0, 12)}`,
+        timestamp: new Date().toISOString(),
+      },
+    },
+    status,
+    corsHeaders,
+  );
+}
+
+export function optionAError(
+  status: number,
+  code: string,
+  message: string,
+  corsHeaders: Record<string, string> = {},
+  correlationId?: string,
+): Response {
+  return jsonResponse(
+    {
+      success: false,
+      error: {
+        code,
+        message,
+      },
+      detail: message,
+      meta: {
+        schema_version: '1.0',
+        correlation_id: correlationId ?? `req_${crypto.randomUUID().slice(0, 12)}`,
+        timestamp: new Date().toISOString(),
+      },
+    },
+    status,
+    corsHeaders,
+  );
 }
 
 export function handlePreflight(req: Request): Response | null {

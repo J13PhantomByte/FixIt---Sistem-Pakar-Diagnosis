@@ -16,6 +16,7 @@ interface AgentPageProps {
   cloudRefreshNonce?: number;
   onClearClaimFeedback?: () => void;
   onClearGuestSession?: () => void;
+  onGuestSessionActivated?: (session: GuestSessionInfo) => Promise<void> | void;
   passwordRecoveryMode?: boolean;
   onClearPasswordRecovery?: () => void;
   onCloudAuthenticated?: (user: CloudUser, accessToken: string) => void;
@@ -40,6 +41,7 @@ export function AgentPage({
   cloudRefreshNonce = 0,
   onClearClaimFeedback,
   onClearGuestSession,
+  onGuestSessionActivated,
   passwordRecoveryMode = false,
   onClearPasswordRecovery,
   onCloudAuthenticated,
@@ -115,6 +117,7 @@ export function AgentPage({
           cloudRefreshNonce={cloudRefreshNonce}
           onClearClaimFeedback={onClearClaimFeedback}
           onClearGuestSession={onClearGuestSession}
+          onGuestSessionActivated={onGuestSessionActivated}
           passwordRecoveryMode={passwordRecoveryMode}
           onClearPasswordRecovery={onClearPasswordRecovery}
           onAuthenticated={onCloudAuthenticated}

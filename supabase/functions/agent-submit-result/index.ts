@@ -1,4 +1,7 @@
 import {buildCorsHeaders, handlePreflight, jsonError, jsonResponse} from '../_shared/cors.ts';
+import {buildRecommendations} from '../_shared/diagnosis/recommendations.ts';
+import {calculateRiskLevel} from '../_shared/diagnosis/risk-level.ts';
+import type {EvidenceItem, MatchedRule} from '../_shared/diagnosis/types.ts';
 import {
   VALID_DIAGNOSIS_STATUSES,
   VALID_RULE_CODES,
@@ -120,7 +123,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         corsHeaders,
       );
     }
-    if (job.status !== 'claimed' && job.status !== 'running') {
+    if (!['claimed', 'collecting', 'uploading', 'running'].includes(job.status)) {
       return jsonError(409, `Job tidak dapat diselesaikan karena berstatus '${job.status}'.`, corsHeaders);
     }
   }
@@ -211,6 +214,56 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const kbVersion = cleanText(body.knowledge_base_version, 32, '') || null;
   const categoryId = cleanText(body.category_id, 64, '') || null;
 
+  const normalizedMatchedRules: MatchedRule[] = matchedRules
+    .filter((raw): raw is Record<string, unknown> => Boolean(raw) && typeof raw === 'object')
+    .map((rule) => ({
+      rule_id: cleanText(rule.rule_id, 32, '').toUpperCase(),
+      title: cleanText(rule.title, 240, ''),
+      category_id: cleanText(rule.category_id, 64, 'umum'),
+      category_name: cleanText(rule.category_name, 120, 'Umum'),
+      severity: VALID_SEVERITIES.has(cleanText(rule.severity, 32, 'sedang').toLowerCase())
+        ? (cleanText(rule.severity, 32, 'sedang').toLowerCase() as 'tinggi' | 'sedang' | 'rendah')
+        : 'sedang',
+      match_type: cleanText(rule.match_type, 32, 'partial') === 'full' ? 'full' : 'partial',
+      match_label: cleanText(rule.match_label, 80, 'Terpenuhi Sebagian'),
+      match_percentage: asNumber(rule.match_percentage, 0),
+      matched_count: Math.trunc(asNumber(rule.matched_count, 0)),
+      total_conditions: Math.trunc(asNumber(rule.total_conditions, 0)),
+      matched_symptoms: [],
+      missing_symptoms: [],
+      conclusion: cleanText(rule.conclusion, 1000, ''),
+      reason: cleanText(rule.reason, 2000, ''),
+      solutions: asArray(rule.solutions).map((s) => cleanText(s, 500, '')).filter(Boolean),
+      derived_fact: cleanText(rule.derived_fact, 80, 'F_LOCAL'),
+    }));
+
+  const typedEvidence: EvidenceItem[] = evidenceItems
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .map((item) => ({
+      fact_id: cleanText(item.fact_id, 32, ''),
+      component: cleanText(item.component, 80, ''),
+      observed: cleanText(item.observed, 200, ''),
+      threshold: cleanText(item.threshold, 200, ''),
+      status: cleanText(item.status, 16, 'warning') === 'critical' ? 'critical' : 'warning',
+    }));
+
+  const unsupportedSensorsList = asArray(body.unsupported_sensors)
+    .map((item) => cleanText(item, 200, ''))
+    .filter(Boolean);
+
+  const computedRiskLevel = calculateRiskLevel({
+    matchedRules: normalizedMatchedRules,
+    evidence: typedEvidence,
+    measuredSensorCount: typedEvidence.length > 0 ? typedEvidence.length : 1,
+    hasUserSymptoms: selectedSymptoms.length > 0,
+  });
+
+  const computedRecommendations = buildRecommendations({
+    matchedRules: normalizedMatchedRules,
+    unsupportedSensors: unsupportedSensorsList,
+    riskLevel: computedRiskLevel,
+  });
+
   const {error: insertDiagErr} = await serviceClient.from('diagnoses').insert({
     id: diagnosisId,
     user_id: device.user_id,
@@ -223,11 +276,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
     diagnosis_summary: diagnosisSummary,
     confidence_score: Math.max(0, Math.min(100, confidenceScore)),
     top_conclusion: topConclusion,
+    risk_level: computedRiskLevel,
+    recommendations: computedRecommendations,
+    engine_version: agentVersion,
+    engine_source: 'local_agent',
+    schema_version: '1.0',
     agent_version: agentVersion,
     knowledge_base_version: kbVersion,
     collected_facts: asArray(body.collected_facts),
     evidence: evidenceItems,
-    unsupported_sensors: asArray(body.unsupported_sensors),
+    unsupported_sensors: unsupportedSensorsList,
     telemetry_snapshot:
       body.telemetry_snapshot && typeof body.telemetry_snapshot === 'object'
         ? body.telemetry_snapshot

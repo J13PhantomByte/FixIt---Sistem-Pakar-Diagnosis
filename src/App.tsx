@@ -333,6 +333,10 @@ export default function App() {
                 void clearGuestSession();
                 setGuestSession(null);
               }}
+              onGuestSessionActivated={async (nextGuest) => {
+                await saveGuestSession(nextGuest);
+                setGuestSession(nextGuest);
+              }}
               passwordRecoveryMode={passwordRecoveryMode}
               onClearPasswordRecovery={() => setPasswordRecoveryMode(false)}
               onCloudAuthenticated={(user, token) => {

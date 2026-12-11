@@ -47,6 +47,12 @@ interface RawDiagnosisRow {
   top_conclusion: string | null;
   agent_version: string | null;
   knowledge_base_version: string | null;
+  risk_level?: string | null;
+  detected_facts?: unknown[] | null;
+  recommendations?: unknown[] | null;
+  engine_version?: string | null;
+  engine_source?: string | null;
+  schema_version?: string | null;
   collected_facts?: string[] | null;
   evidence?: unknown[] | null;
   unsupported_sensors?: string[] | null;
@@ -256,6 +262,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
         top_conclusion,
         agent_version,
         knowledge_base_version,
+        risk_level,
+        detected_facts,
+        recommendations,
+        engine_version,
+        engine_source,
+        schema_version,
         collected_facts,
         evidence,
         unsupported_sensors,
@@ -335,6 +347,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
           category_id: row.category_id,
           source_type: row.source_type,
           status: row.diagnosis_status,
+          risk_level: row.risk_level ?? null,
+          detected_facts: row.detected_facts ?? [],
+          recommendations: row.recommendations ?? [],
+          engine_version: row.engine_version ?? null,
+          engine_source: row.engine_source ?? null,
+          schema_version: row.schema_version ?? '1.0',
           agent_version: row.agent_version,
           knowledge_base_version: row.knowledge_base_version,
           symptom_count: validSymptoms.length,
@@ -387,6 +405,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
         top_conclusion,
         agent_version,
         knowledge_base_version,
+        risk_level,
+        engine_source,
+        engine_version,
         diagnosed_at,
         synced_at,
         created_at,
@@ -453,6 +474,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
       category_id: row.category_id,
       source_type: row.source_type,
       status: row.diagnosis_status,
+      risk_level: row.risk_level ?? null,
+      engine_source: row.engine_source ?? null,
+      engine_version: row.engine_version ?? null,
       agent_version: row.agent_version,
       knowledge_base_version: row.knowledge_base_version,
       symptom_count: validSymptoms.length,

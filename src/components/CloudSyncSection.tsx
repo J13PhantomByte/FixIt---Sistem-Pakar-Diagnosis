@@ -10,8 +10,8 @@ import {
 import {
   cancelCloudDiagnosisJob,
   cancelGuestDiagnosisJob,
-  createCloudDiagnosisJob,
   createCloudPairingCode,
+  createScanSession,
   disconnectCloudDevice,
   disconnectGuestSession,
   fetchCloudDiagnoses,
@@ -20,12 +20,12 @@ import {
   fetchCloudSyncStatus,
   fetchGuestDashboardStatus,
   fetchGuestDiagnosisDetail,
+  fetchScanStatus,
   isDeviceOnline,
   loginCloudUser,
   logoutCloudUser,
   registerCloudUser,
   revokeGuestDevice,
-  startGuestDiagnosisJob,
 } from '../services/cloudApi';
 import {subscribeCloudUpdates, type RealtimeMode} from '../services/realtimeClient';
 import type {
@@ -35,10 +35,12 @@ import type {
   CloudPairingCodeResponse,
   CloudSyncStatusResponse,
   CloudUser,
+  CreateScanResponse,
   DiagnosisJob,
   DiagnosisJobStatus,
   DiagnosisResponse,
   GuestSessionInfo,
+  ScanStatusResponse,
 } from '../types/fixit';
 import {DiagnosisResultView} from './DiagnosisResultView';
 import {HardwareTelemetryGrid} from './HardwareTelemetryGrid';
@@ -53,6 +55,7 @@ interface CloudSyncSectionProps {
   cloudRefreshNonce?: number;
   onClearClaimFeedback?: () => void;
   onClearGuestSession?: () => void;
+  onGuestSessionActivated?: (session: GuestSessionInfo) => Promise<void> | void;
   passwordRecoveryMode?: boolean;
   onClearPasswordRecovery?: () => void;
   onAuthenticated: (user: CloudUser, accessToken: string) => void;
@@ -75,15 +78,28 @@ function formatDateTime(iso: string | null | undefined): string {
   }
 }
 
+function isSafeClaimUri(uri: string | null | undefined): uri is string {
+  return Boolean(
+    uri && /^fixit:\/\/claim\?token=fxt_claim_[A-Za-z0-9_-]{16,140}$/.test(uri.trim()),
+  );
+}
+
 function getJobStatusMeta(status: DiagnosisJobStatus): {
   label: string;
   badgeClass: string;
   description: string;
 } {
   switch (status) {
+    case 'waiting_for_agent':
+      return {
+        label: 'Menunggu Windows Agent',
+        badgeClass: 'border-[#FBBF24]/50 bg-[#1F1A12] text-[#FBBF24]',
+        description:
+          'Sesi scan siap. Buka FixIt Agent di komputer Anda atau jalankan perintah klaim sekali pakai.',
+      };
     case 'pending':
       return {
-        label: 'Menunggu Agent',
+        label: 'Menunggu Antrean Agent',
         badgeClass: 'border-[#FBBF24]/50 bg-[#1F1A12] text-[#FBBF24]',
         description: 'Job berada di antrean Supabase dan menunggu Agent PC mengambilnya.',
       };
@@ -91,7 +107,26 @@ function getJobStatusMeta(status: DiagnosisJobStatus): {
       return {
         label: 'Diambil Agent',
         badgeClass: 'border-[#22D3EE]/50 bg-[#0D212F] text-[#22D3EE]',
-        description: 'Agent PC telah mengklaim job dan bersiap memindai perangkat keras.',
+        description: 'Agent PC telah mengklaim sesi scan dan bersiap mengumpulkan telemetri.',
+      };
+    case 'collecting':
+      return {
+        label: 'Mengumpulkan Telemetri',
+        badgeClass: 'border-[#06B6D4]/60 bg-[#0D212F] text-[#22D3EE]',
+        description: 'Agent sedang membaca sensor CPU, RAM, Disk, GPU, Baterai, dan Jaringan.',
+      };
+    case 'uploading':
+      return {
+        label: 'Mengunggah Telemetri',
+        badgeClass: 'border-[#06B6D4]/60 bg-[#0D212F] text-[#22D3EE]',
+        description: 'Agent sedang mengirim snapshot telemetri tervalidasi melalui HTTPS.',
+      };
+    case 'processing':
+      return {
+        label: 'Forward Chaining di Cloud',
+        badgeClass: 'border-[#14B8A6]/60 bg-[#0D2426] text-[#14B8A6]',
+        description:
+          'Supabase Edge Engine sedang mengevaluasi aturan sistem pakar Forward Chaining.',
       };
     case 'running':
       return {
@@ -104,26 +139,26 @@ function getJobStatusMeta(status: DiagnosisJobStatus): {
       return {
         label: 'Selesai',
         badgeClass: 'border-[#34D399]/50 bg-[#0E241E] text-[#34D399]',
-        description: 'Hasil diagnosis lokal telah dikirim ke Supabase dan siap ditinjau.',
+        description: 'Laporan diagnosis Forward Chaining telah tersimpan dan siap ditinjau.',
       };
     case 'failed':
       return {
         label: 'Gagal',
         badgeClass: 'border-[#FB7185]/50 bg-[#25131B] text-[#FB7185]',
-        description: 'Eksekusi diagnosis di Agent mengalami kegagalan.',
+        description: 'Eksekusi scan atau evaluasi telemetri mengalami kegagalan.',
       };
     case 'expired':
       return {
         label: 'Kedaluwarsa',
         badgeClass: 'border-[#94A3B8]/40 bg-[#151E30] text-[#94A3B8]',
-        description: 'Agent tidak aktif sebelum batas waktu tunggu job berakhir.',
+        description: 'Agent tidak aktif sebelum batas waktu tunggu sesi scan berakhir.',
       };
     case 'cancelled':
     default:
       return {
         label: 'Dibatalkan',
         badgeClass: 'border-[#94A3B8]/40 bg-[#151E30] text-[#94A3B8]',
-        description: 'Permintaan diagnosis dibatalkan oleh pengguna.',
+        description: 'Permintaan scan dibatalkan oleh pengguna.',
       };
   }
 }
@@ -143,13 +178,18 @@ function toDiagnosisResponse(detail: CloudDiagnosisDetail): DiagnosisResponse {
     created_at: detail.synced_at,
     source_type: detail.source_type,
     status: validStatus,
+    risk_level: detail.risk_level ?? null,
+    engine_version: detail.engine_version ?? null,
+    engine_source: detail.engine_source ?? null,
     category_id: detail.category_id,
     selected_symptoms: detail.selected_symptoms,
     unknown_symptoms: detail.unknown_symptoms,
     collected_facts: detail.collected_facts,
+    detected_facts: detail.detected_facts,
     evidence: detail.evidence,
     unsupported_sensors: detail.unsupported_sensors,
     matched_rules: detail.matched_rules,
+    recommendations: detail.recommendations,
     inference_trace: detail.inference_trace,
     formula_explanation: detail.formula_explanation,
     summary_message: detail.summary_message,
@@ -166,6 +206,7 @@ export function CloudSyncSection({
   cloudRefreshNonce = 0,
   onClearClaimFeedback,
   onClearGuestSession,
+  onGuestSessionActivated,
   passwordRecoveryMode = false,
   onClearPasswordRecovery,
   onAuthenticated,
@@ -214,6 +255,12 @@ export function CloudSyncSection({
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<CloudDiagnosisDetail | null>(null);
   const [loadingDetailId, setLoadingDetailId] = useState<string | null>(null);
+
+  const [activeWebsiteScan, setActiveWebsiteScan] = useState<CreateScanResponse | null>(null);
+  const [activeScanStatus, setActiveScanStatus] = useState<ScanStatusResponse | null>(null);
+  const [startingWebsiteScan, setStartingWebsiteScan] = useState<boolean>(false);
+  const [websiteScanError, setWebsiteScanError] = useState<string | null>(null);
+  const [copiedClaimCli, setCopiedClaimCli] = useState<boolean>(false);
 
   const detailRef = useRef<HTMLDivElement | null>(null);
   const supabaseReady = isSupabaseConfigured();
@@ -414,6 +461,71 @@ export function CloudSyncSection({
     }
   }, [jobs, trackedJobId, handleViewDetail]);
 
+  const pollActiveWebsiteScan = useCallback(async () => {
+    if (!activeWebsiteScan) return;
+    try {
+      const statusRes = await fetchScanStatus(activeWebsiteScan.scan_session_id, {
+        accessToken: cloudAccessToken,
+        guestSessionToken:
+          activeWebsiteScan.guest_session_token ?? guestSession?.guest_session_token ?? null,
+      });
+      setActiveScanStatus(statusRes);
+      if (
+        statusRes.device?.id &&
+        activeWebsiteScan.guest_session_token &&
+        !isAuthenticatedMode &&
+        !guestSession
+      ) {
+        void onGuestSessionActivated?.({
+          device_id: statusRes.device.id,
+          device_name: statusRes.device.device_name,
+          guest_session_token: activeWebsiteScan.guest_session_token,
+          realtime_topic: activeWebsiteScan.realtime_topic ?? '',
+          expires_at: activeWebsiteScan.expires_at,
+        });
+      }
+      if (statusRes.report && !autoOpenedJobIdsRef.current.has(statusRes.scan_session.id)) {
+        autoOpenedJobIdsRef.current.add(statusRes.scan_session.id);
+        setSelectedDetail(statusRes.report);
+      }
+    } catch {
+      // Abaikan gangguan polling sementara
+    }
+  }, [
+    activeWebsiteScan,
+    cloudAccessToken,
+    guestSession,
+    isAuthenticatedMode,
+    onGuestSessionActivated,
+  ]);
+
+  useEffect(() => {
+    if (!activeWebsiteScan) return;
+    const currentStatus = activeScanStatus?.scan_session.status ?? activeWebsiteScan.status;
+    const isTerminal =
+      currentStatus === 'completed' ||
+      currentStatus === 'failed' ||
+      currentStatus === 'expired' ||
+      currentStatus === 'cancelled';
+    if (isTerminal) return;
+
+    void pollActiveWebsiteScan();
+    return subscribeCloudUpdates({
+      enabled: true,
+      guestRealtimeTopic:
+        activeWebsiteScan.realtime_topic ?? guestSession?.realtime_topic ?? undefined,
+      onUpdate: () => {
+        void pollActiveWebsiteScan();
+      },
+      pollIntervalMs: 2500,
+    });
+  }, [
+    activeWebsiteScan,
+    activeScanStatus?.scan_session.status,
+    guestSession?.realtime_topic,
+    pollActiveWebsiteScan,
+  ]);
+
   const handleAuthSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setAuthError(null);
@@ -570,6 +682,38 @@ export function CloudSyncSection({
     });
   };
 
+  const handleStartWebsiteScan = async (options: {preferClaim?: boolean} = {}) => {
+    setStartingWebsiteScan(true);
+    setWebsiteScanError(null);
+    setDashboardError(null);
+    setCopiedClaimCli(false);
+    try {
+      const scanRes = await createScanSession({
+        deviceId: options.preferClaim ? null : selectedJobDeviceId || null,
+        categoryId: selectedJobCategory || null,
+        symptomIds: selectedJobSymptoms,
+        preferClaim: Boolean(options.preferClaim),
+        accessToken: cloudAccessToken,
+        guestSessionToken: guestSession?.guest_session_token ?? null,
+      });
+      setActiveWebsiteScan(scanRes);
+      setActiveScanStatus(null);
+      setTrackedJobId(scanRes.scan_session_id);
+      if (scanRes.job) {
+        setJobs((prev) => [scanRes.job, ...prev.filter((item) => item.id !== scanRes.job.id)]);
+      }
+      setSelectedJobSymptoms([]);
+      setShowOptionalSymptoms(false);
+    } catch (err) {
+      const msg =
+        err instanceof ApiError ? err.message : 'Gagal membuat sesi scan komputer di cloud.';
+      setWebsiteScanError(msg);
+      setDashboardError(msg);
+    } finally {
+      setStartingWebsiteScan(false);
+    }
+  };
+
   const handleCreateDiagnosisJob = async () => {
     if (!isGuestMode && !selectedJobDeviceId) {
       setDashboardError('Pilih perangkat Windows Agent terlebih dahulu.');
@@ -578,19 +722,15 @@ export function CloudSyncSection({
     setCreatingJob(true);
     setDashboardError(null);
     try {
-      const created =
-        isGuestMode && guestSession
-          ? await startGuestDiagnosisJob(guestSession.guest_session_token, {
-              categoryId: selectedJobCategory || null,
-              symptomIds: selectedJobSymptoms,
-            })
-          : await createCloudDiagnosisJob({
-              deviceId: selectedJobDeviceId,
-              categoryId: selectedJobCategory || null,
-              symptomIds: selectedJobSymptoms,
-            });
-      setTrackedJobId(created.id);
-      setJobs((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      const scanRes = await createScanSession({
+        deviceId: isGuestMode ? (guestSession?.device_id ?? null) : selectedJobDeviceId,
+        categoryId: selectedJobCategory || null,
+        symptomIds: selectedJobSymptoms,
+        accessToken: cloudAccessToken,
+        guestSessionToken: guestSession?.guest_session_token ?? null,
+      });
+      setTrackedJobId(scanRes.scan_session_id);
+      setJobs((prev) => [scanRes.job, ...prev.filter((item) => item.id !== scanRes.job.id)]);
       setSelectedJobSymptoms([]);
       setShowOptionalSymptoms(false);
     } catch (err) {
@@ -624,6 +764,9 @@ export function CloudSyncSection({
   const pairCommand = pairingCodeInfo
     ? `FixIt-Diagnostic-Agent.exe --pair-cloud ${pairingCodeInfo.pairing_code} --cloud-url ${edgeTargetUrl}`
     : '';
+  const claimCliCommand = activeWebsiteScan?.claim_token
+    ? `FixIt-Diagnostic-Agent.exe --claim ${activeWebsiteScan.claim_token}`
+    : '';
 
   const handleCopyCommand = async () => {
     if (!pairCommand || typeof navigator === 'undefined' || !navigator.clipboard) return;
@@ -633,6 +776,110 @@ export function CloudSyncSection({
     } catch {
       setCopiedCmd(false);
     }
+  };
+
+  const handleCopyClaimCommand = async () => {
+    if (!claimCliCommand || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(claimCliCommand);
+      setCopiedClaimCli(true);
+    } catch {
+      setCopiedClaimCli(false);
+    }
+  };
+
+  const renderWebsiteClaimBanner = () => {
+    if (!activeWebsiteScan) return null;
+    const currentStatus = activeScanStatus?.scan_session.status ?? activeWebsiteScan.status;
+    const statusMeta = getJobStatusMeta(currentStatus);
+    const validClaimUri = isSafeClaimUri(activeWebsiteScan.claim_uri)
+      ? activeWebsiteScan.claim_uri
+      : null;
+
+    return (
+      <div className="rounded-xl border border-[#22D3EE]/50 bg-[#0D1A2D] p-4 sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span
+                className={`rounded border px-2 py-0.5 font-mono-tabular font-semibold ${statusMeta.badgeClass}`}
+              >
+                {statusMeta.label}
+              </span>
+              <span className="font-mono-tabular text-[#94A3B8]">
+                Sesi: {activeWebsiteScan.scan_session_id.slice(0, 8)}
+              </span>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]">{statusMeta.description}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveWebsiteScan(null);
+              setActiveScanStatus(null);
+            }}
+            className="inline-flex min-h-[34px] items-center rounded border border-[#263859] bg-[#0A1120] px-3 text-xs text-[#94A3B8] hover:text-[#F8FAFC]"
+          >
+            Tutup Sesi
+          </button>
+        </div>
+
+        {currentStatus === 'waiting_for_agent' && activeWebsiteScan.claim_token ? (
+          <div className="mt-4 space-y-3 border-t border-[#263859] pt-3">
+            <div className="flex flex-wrap items-center gap-3">
+              {validClaimUri ? (
+                <a
+                  href={validClaimUri}
+                  className="inline-flex min-h-[42px] items-center justify-center rounded-lg bg-[#06B6D4] px-4 py-2 text-xs font-semibold text-[#04121E] transition-colors hover:bg-[#22D3EE]"
+                >
+                  Buka FixIt Windows Agent (fixit://)
+                </a>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void pollActiveWebsiteScan()}
+                className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#111C33] px-3.5 text-xs font-medium text-[#CBD5E1] hover:border-[#22D3EE]"
+              >
+                Periksa Status Scan
+              </button>
+            </div>
+            <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-3">
+              <p className="text-xs text-[#94A3B8]">
+                Jika browser tidak memicu protocol <code className="text-[#22D3EE]">fixit://</code>,
+                jalankan perintah berikut pada Windows Agent:
+              </p>
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <code className="overflow-x-auto font-mono-tabular text-xs text-[#E2E8F0]">
+                  {claimCliCommand}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyClaimCommand()}
+                  className="inline-flex min-h-[34px] shrink-0 items-center rounded border border-[#263859] bg-[#182642] px-3 text-xs font-medium text-[#22D3EE] hover:border-[#22D3EE]"
+                >
+                  {copiedClaimCli ? 'Tersalin' : 'Salin Perintah'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {activeScanStatus?.report ? (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#263859] pt-3">
+            <span className="text-xs font-semibold text-[#34D399]">
+              Hasil analisis Cloud Forward Chaining sudah tersedia di bawah.
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedDetail(activeScanStatus.report)}
+              className="inline-flex min-h-[36px] items-center rounded-lg bg-[#06B6D4] px-3.5 text-xs font-semibold text-[#04121E] hover:bg-[#22D3EE]"
+            >
+              Tampilkan Laporan
+            </button>
+          </div>
+        ) : null}
+      </div>
+    );
   };
 
   const renderOptionalAuthForm = (heading: string, subcopy: string, submitLabel: string) => (
@@ -843,15 +1090,16 @@ export function CloudSyncSection({
 
   // 2. Zero-Config Onboarding (neither authenticated nor claimed guest device)
   if (!isAuthenticatedMode && !isGuestMode) {
+    const onboardingResult = selectedDetail ? toDiagnosisResponse(selectedDetail) : null;
     return (
       <section
         aria-labelledby="cloud-sync-auth-heading"
-        className="rounded-xl border border-[#263859] bg-[#111C33] p-5 sm:p-6"
+        className="space-y-6 rounded-xl border border-[#263859] bg-[#111C33] p-5 sm:p-6"
       >
         {claimingDevice ? (
           <div
             role="status"
-            className="mb-5 rounded-lg border border-[#22D3EE]/50 bg-[#0D212F] px-4 py-3 text-xs text-[#22D3EE]"
+            className="rounded-lg border border-[#22D3EE]/50 bg-[#0D212F] px-4 py-3 text-xs text-[#22D3EE]"
           >
             Menghubungkan perangkat Anda secara otomatis ke dashboard browser ini...
           </div>
@@ -860,7 +1108,7 @@ export function CloudSyncSection({
         {claimError ? (
           <div
             role="alert"
-            className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#FB7185]/50 bg-[#0A1120] px-4 py-3 text-xs text-[#FB7185]"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#FB7185]/50 bg-[#0A1120] px-4 py-3 text-xs text-[#FB7185]"
           >
             <span>{claimError}</span>
             {onClearClaimFeedback ? (
@@ -878,33 +1126,55 @@ export function CloudSyncSection({
         <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
           <div className="space-y-4 lg:col-span-6">
             <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
-              Zero-Config Automatic Agent · Tanpa Login & Tanpa Pairing
+              Cloud Architecture Option A · Tanpa Login & Tanpa Pairing
             </p>
             <h2 id="cloud-sync-auth-heading" className="text-xl font-bold text-[#F8FAFC]">
-              Diagnosis Otomatis Langsung dari Windows Agent
+              Pindai Komputer Sekarang via Cloud & Windows Agent
             </h2>
             <p className="text-sm leading-relaxed text-[#CBD5E1]">
-              Anda tidak perlu membuat akun atau mengetik kode pairing terlebih dahulu. Unduh dan
-              jalankan{' '}
+              Klik tombol di bawah untuk memulai sesi scan instan, atau jalankan{' '}
               <code className="font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>{' '}
-              di bawah — Agent otomatis mendeteksi perangkat keras, menjalankan mesin Forward
-              Chaining lokal, dan membuka dashboard ini dengan sesi perangkat terisolasi.
+              pada PC Windows Anda. Agent membaca sensor secara read-only dan mengirim telemetri ke{' '}
+              <strong className="text-[#22D3EE]">Supabase Edge Forward Chaining</strong>.
             </p>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={startingWebsiteScan || !supabaseReady}
+                onClick={() => void handleStartWebsiteScan({preferClaim: true})}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-[#06B6D4] px-5 py-2.5 text-sm font-semibold text-[#04121E] transition-colors hover:bg-[#22D3EE] disabled:opacity-50"
+              >
+                {startingWebsiteScan ? 'Membuat Sesi Scan...' : 'Pindai Komputer Sekarang'}
+              </button>
+            </div>
+
+            {websiteScanError ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-[#FB7185]/50 bg-[#0A1120] px-3.5 py-2.5 text-xs text-[#FB7185]"
+              >
+                {websiteScanError}
+              </div>
+            ) : null}
+
+            {renderWebsiteClaimBanner()}
 
             <ol className="space-y-2.5 rounded-lg border border-[#263859] bg-[#0A1120] p-4 text-xs leading-relaxed text-[#CBD5E1]">
               <li>
-                <strong className="font-mono-tabular text-[#22D3EE]">01.</strong> Unduh & klik dua
-                kali <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code> pada PC
-                Windows Anda.
+                <strong className="font-mono-tabular text-[#22D3EE]">01.</strong> Klik{' '}
+                <strong>Pindai Komputer Sekarang</strong> atau jalankan{' '}
+                <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code> di Windows.
               </li>
               <li>
                 <strong className="font-mono-tabular text-[#22D3EE]">02.</strong> Agent otomatis
-                mendaftarkan perangkat, memindai CPU/RAM/Disk/Baterai/Suhu, dan mengirim hasil ke
-                cloud melalui HTTPS.
+                mengklaim sesi scan, membaca sensor CPU/RAM/Disk/Baterai/Suhu, dan mengirim
+                telemetri melalui HTTPS.
               </li>
               <li>
-                <strong className="font-mono-tabular text-[#22D3EE]">03.</strong> Browser terbuka
-                otomatis menampilkan telemetri live, pemicu diagnosis ulang, dan riwayat perangkat.
+                <strong className="font-mono-tabular text-[#22D3EE]">03.</strong> Supabase Edge
+                Function mengevaluasi aturan Forward Chaining dan menampilkan Risk Level serta
+                rekomendasi secara real-time.
               </li>
             </ol>
 
@@ -927,6 +1197,16 @@ export function CloudSyncSection({
             )}
           </div>
         </div>
+
+        {onboardingResult && selectedDetail ? (
+          <div className="border-t border-[#263859] pt-5">
+            <DiagnosisResultView
+              result={onboardingResult}
+              onResetDiagnosis={() => setSelectedDetail(null)}
+              onOpenTools={onOpenTools}
+            />
+          </div>
+        ) : null}
       </section>
     );
   }
@@ -934,7 +1214,14 @@ export function CloudSyncSection({
   // 3. Connected Dashboard Hub (supports both Guest Mode and Authenticated Account Mode)
   const deviceLookup = new Map(devices.map((dev) => [dev.id, dev]));
   const activeJobCount = jobs.filter(
-    (job) => job.status === 'pending' || job.status === 'claimed' || job.status === 'running',
+    (job) =>
+      job.status === 'pending' ||
+      job.status === 'waiting_for_agent' ||
+      job.status === 'claimed' ||
+      job.status === 'collecting' ||
+      job.status === 'uploading' ||
+      job.status === 'processing' ||
+      job.status === 'running',
   ).length;
   const selectedJobDevice =
     deviceLookup.get(selectedJobDeviceId) ?? activeDevices[0] ?? devices[0] ?? null;
@@ -1177,25 +1464,38 @@ export function CloudSyncSection({
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#263859] pb-3">
             <div>
               <p className="font-mono-tabular text-xs font-medium text-[#22D3EE]">
-                Eksekusi Jarak Jauh via Supabase Job Queue
+                Eksekusi Cloud Architecture Option A · Edge Forward Chaining
               </p>
               <h3 className="mt-1 text-base font-bold text-[#F8FAFC]">
                 Jalankan Diagnosis pada PC Agent
               </h3>
               <p className="mt-1 text-xs text-[#94A3B8]">
-                Agent memindai sensor CPU, RAM, disk, GPU, baterai, dan jaringan secara lokal
-                menggunakan mesin Forward Chaining, lalu mengirim hasilnya otomatis ke dashboard
-                ini.
+                Agent mengumpulkan telemetri CPU, RAM, disk, GPU, baterai, dan jaringan secara
+                read-only lalu mengirimnya ke Supabase Edge Engine untuk dianalisis.
               </p>
             </div>
+            {isAuthenticatedMode ? (
+              <button
+                type="button"
+                disabled={startingWebsiteScan}
+                onClick={() => void handleStartWebsiteScan({preferClaim: true})}
+                className="inline-flex min-h-[38px] shrink-0 items-center rounded-lg border border-[#22D3EE]/50 bg-[#111C33] px-3.5 text-xs font-semibold text-[#22D3EE] hover:bg-[#182642] disabled:opacity-50"
+              >
+                {startingWebsiteScan ? 'Membuat Token...' : 'Pindai PC Baru (fixit://)'}
+              </button>
+            ) : null}
           </div>
 
+          {activeWebsiteScan ? <div className="mt-4">{renderWebsiteClaimBanner()}</div> : null}
+
           {activeDevices.length === 0 ? (
-            <p className="mt-4 rounded-lg border border-[#263859] bg-[#111C33] p-3.5 text-xs text-[#94A3B8]">
-              Belum ada perangkat aktif. Jalankan{' '}
-              <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code> pada komputer
-              Windows Anda untuk menghubungkan perangkat secara otomatis.
-            </p>
+            <div className="mt-4 space-y-3 rounded-lg border border-[#263859] bg-[#111C33] p-3.5 text-xs text-[#94A3B8]">
+              <p>
+                Belum ada perangkat aktif. Klik <strong>Pindai PC Baru (fixit://)</strong> di atas
+                atau jalankan <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>{' '}
+                pada komputer Windows Anda untuk menghubungkan perangkat secara otomatis.
+              </p>
+            </div>
           ) : (
             <div className="mt-4 space-y-4">
               <div className="grid gap-3 md:grid-cols-12 md:items-end">
@@ -1328,9 +1628,12 @@ export function CloudSyncSection({
             </h3>
             <div className="space-y-2.5">
               {jobs.slice(0, 6).map((job) => {
-                const dev = deviceLookup.get(job.device_id);
+                const dev = job.device_id ? deviceLookup.get(job.device_id) : undefined;
                 const meta = getJobStatusMeta(job.status);
-                const canCancel = job.status === 'pending' || job.status === 'claimed';
+                const canCancel =
+                  job.status === 'pending' ||
+                  job.status === 'waiting_for_agent' ||
+                  job.status === 'claimed';
                 return (
                   <article
                     key={job.id}
@@ -1568,7 +1871,7 @@ export function CloudSyncSection({
               Hasil Diagnosis Tersinkronisasi ({diagnoses.length})
             </h3>
             <span className="text-xs text-[#94A3B8]">
-              Dijalankan oleh mesin Forward Chaining lokal pada PC Agent
+              Dianalisis oleh Forward Chaining (Cloud Edge / PC Agent)
             </span>
           </div>
 
@@ -1600,6 +1903,14 @@ export function CloudSyncSection({
                           <span aria-hidden="true">·</span>
                           <span className="font-semibold text-[#22D3EE]">
                             {item.highest_match_pct.toFixed(1)}%
+                          </span>
+                        </>
+                      ) : null}
+                      {item.risk_level ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold uppercase text-[#FBBF24]">
+                            Risiko: {item.risk_level}
                           </span>
                         </>
                       ) : null}

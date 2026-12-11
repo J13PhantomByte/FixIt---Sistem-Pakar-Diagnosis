@@ -50,8 +50,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const nextStatus = cleanText(body.status, 32, '').toLowerCase();
-  if (nextStatus !== 'running' && nextStatus !== 'failed') {
-    return jsonError(422, 'Status transisi Agent hanya mengizinkan running atau failed.', corsHeaders);
+  const allowedNextStatuses = new Set(['collecting', 'uploading', 'running', 'failed']);
+  if (!allowedNextStatuses.has(nextStatus)) {
+    return jsonError(
+      422,
+      'Status transisi Agent hanya mengizinkan collecting, uploading, running, atau failed.',
+      corsHeaders,
+    );
   }
 
   const {data: job, error: lookupError} = await serviceClient
@@ -68,7 +73,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonError(403, 'Job ini bukan milik perangkat aktif saat ini.', corsHeaders);
   }
 
-  const allowedPrev = nextStatus === 'running' ? ['claimed'] : ['claimed', 'running'];
+  const allowedPrevByNext: Record<string, string[]> = {
+    collecting: ['claimed', 'pending'],
+    running: ['claimed', 'collecting'],
+    uploading: ['claimed', 'collecting', 'running'],
+    failed: ['claimed', 'collecting', 'uploading', 'running'],
+  };
+  const allowedPrev = allowedPrevByNext[nextStatus] ?? [];
   if (!allowedPrev.includes(job.status)) {
     return jsonError(
       409,
@@ -83,7 +94,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     updated_at: nowIso,
   };
 
-  if (nextStatus === 'running') {
+  if (nextStatus === 'collecting' || nextStatus === 'running') {
     patch.started_at = job.started_at ?? nowIso;
   } else if (nextStatus === 'failed') {
     patch.completed_at = nowIso;

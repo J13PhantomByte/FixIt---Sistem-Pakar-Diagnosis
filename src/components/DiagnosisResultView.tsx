@@ -1,5 +1,5 @@
 import {useState} from 'react';
-import type {DiagnosisResponse} from '../types/fixit';
+import type {DiagnosisResponse, RiskLevel} from '../types/fixit';
 
 interface DiagnosisResultViewProps {
   result: DiagnosisResponse;
@@ -11,6 +11,39 @@ function getSeverityLabel(severity: string): string {
   if (severity === 'tinggi') return 'Prioritas Tinggi';
   if (severity === 'sedang') return 'Prioritas Sedang';
   return 'Prioritas Ringan';
+}
+
+function getRiskLevelMeta(risk: RiskLevel | null | undefined): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (risk) {
+    case 'kritis':
+      return {
+        label: 'Risiko Kritis',
+        badgeClass: 'border-[#FB7185]/60 bg-[#25131B] text-[#FB7185]',
+      };
+    case 'tinggi':
+      return {
+        label: 'Risiko Tinggi',
+        badgeClass: 'border-[#FB923C]/60 bg-[#24160F] text-[#FB923C]',
+      };
+    case 'sedang':
+      return {
+        label: 'Risiko Sedang',
+        badgeClass: 'border-[#FBBF24]/50 bg-[#1F1A12] text-[#FBBF24]',
+      };
+    case 'rendah':
+      return {
+        label: 'Risiko Rendah',
+        badgeClass: 'border-[#34D399]/50 bg-[#0E241E] text-[#34D399]',
+      };
+    default:
+      return {
+        label: 'Risiko Belum Terukur',
+        badgeClass: 'border-[#94A3B8]/40 bg-[#151E30] text-[#94A3B8]',
+      };
+  }
 }
 
 export function DiagnosisResultView({
@@ -59,6 +92,26 @@ export function DiagnosisResultView({
                   <span aria-hidden="true">·</span>
                   <span>Tersimpan ke Riwayat</span>
                 </>
+              ) : null}
+              {result.engine_source ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Engine:{' '}
+                    {result.engine_source === 'edge_function'
+                      ? 'Forward Chaining (Cloud Edge)'
+                      : result.engine_source === 'local_agent'
+                        ? 'Forward Chaining (Agent Lokal)'
+                        : 'Forward Chaining (Web)'}
+                  </span>
+                </>
+              ) : null}
+              {result.risk_level ? (
+                <span
+                  className={`rounded border px-2 py-0.5 text-xs font-semibold ${getRiskLevelMeta(result.risk_level).badgeClass}`}
+                >
+                  {getRiskLevelMeta(result.risk_level).label}
+                </span>
               ) : null}
             </div>
             <h2 className="mt-2 text-2xl font-bold text-[#F8FAFC]">Hasil Analisis Sistem Pakar</h2>
@@ -166,6 +219,45 @@ export function DiagnosisResultView({
           ) : null}
         </div>
       </div>
+
+      {/* Prioritized recommendations summary when provided by Cloud Edge Engine */}
+      {result.recommendations && result.recommendations.length > 0 ? (
+        <div className="rounded-xl border border-[#22D3EE]/40 bg-[#111C33] p-5 sm:p-6">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h3 className="text-base font-bold text-[#F8FAFC]">
+              Ringkasan Rekomendasi Prioritas ({result.recommendations.length})
+            </h3>
+            <span className="font-mono-tabular text-xs text-[#22D3EE]">
+              {result.engine_version ? `Engine ${result.engine_version}` : 'Forward Chaining'}
+            </span>
+          </div>
+          <div className="mt-4 grid gap-3 md:grid-cols-2">
+            {result.recommendations.map((rec) => (
+              <div
+                key={rec.rule_id}
+                className="rounded-lg border border-[#263859] bg-[#0A1120] p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-mono-tabular font-semibold text-[#14B8A6]">
+                    {rec.rule_id}
+                  </span>
+                  <span className="font-mono-tabular text-[#94A3B8]">
+                    {getSeverityLabel(rec.priority)}
+                  </span>
+                </div>
+                <h4 className="mt-1.5 text-sm font-bold text-[#F8FAFC]">{rec.title}</h4>
+                <ol className="mt-2 space-y-1 text-xs leading-relaxed text-[#CBD5E1]">
+                  {rec.steps.map((step, stepIdx) => (
+                    <li key={`${rec.rule_id}-rec-${stepIdx}`}>
+                      {stepIdx + 1}. {step}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {/* Matched rules list OR No match guidance */}
       {result.matched_rules.length > 0 ? (

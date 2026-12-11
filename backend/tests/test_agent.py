@@ -16,7 +16,13 @@ from agent.collectors.collector import HardwareCollector
 from agent.credentials import AgentCredentialStore, load_or_create_device_uuid
 from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis
 from agent.local_store import LocalDiagnosisStore
-from agent.main import execute_claimed_job, main as agent_main, run_worker_loop
+from agent.main import (
+    execute_claimed_job,
+    main as agent_main,
+    parse_claim_uri,
+    run_worker_loop,
+    validate_claim_token,
+)
 from agent.sync_client import (  # noqa: E402
     CloudAuthenticationError,
     CloudConfigurationError,
@@ -1376,6 +1382,275 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
             extra_flush = client.flush_pending(limit=10, force_retry_failed=True)
             self.assertEqual(extra_flush["attempted"], 0)
             self.assertEqual(counters["submit"], 1)
+
+    def test_16_claim_uri_and_token_validation_strictness(self) -> None:
+        valid_token = "fxt_claim_AbCdEfGh1234567890_xyz"
+        self.assertEqual(validate_claim_token(f"  {valid_token}  "), valid_token)
+        self.assertEqual(
+            parse_claim_uri(f"fixit://claim?token={valid_token}"),
+            valid_token,
+        )
+        self.assertEqual(
+            parse_claim_uri(f"FIXIT://CLAIM/?token={valid_token}"),
+            valid_token,
+        )
+
+        invalid_uris = [
+            "",
+            "https://fixit-sistem-pakar-diagnosis.vercel.app/?token=fxt_claim_AbCdEfGh1234567890",
+            "fixit://otherhost?token=fxt_claim_AbCdEfGh1234567890",
+            "fixit://claim/extra?token=fxt_claim_AbCdEfGh1234567890",
+            "fixit://claim",
+            f"fixit://claim?token={valid_token}&token={valid_token}",
+            "fixit://claim?token=invalid_prefix_1234567890",
+            "fixit://claim?token=fxt_claim_short",
+            "fixit://claim?token=fxt_claim_bad;rm%20-rf",
+        ]
+        for bad_uri in invalid_uris:
+            with self.subTest(bad_uri=bad_uri):
+                with self.assertRaises(ValueError):
+                    parse_claim_uri(bad_uri)
+
+    def test_17_option_a_claim_uri_cli_submits_telemetry_and_recovers_offline_queue(self) -> None:
+        import io
+        import os
+        from unittest.mock import patch
+
+        agent_logger = logging.getLogger("fixit.agent")
+        prev_handlers = list(agent_logger.handlers)
+        prev_level = agent_logger.level
+        prev_propagate = agent_logger.propagate
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                calls: list[tuple[str, str, dict | None, dict[str, str]]] = []
+                mode = {"offline_telemetry": False}
+
+                def option_a_transport(
+                    _self: CloudSyncClient,
+                    url: str,
+                    method: str,
+                    headers: dict[str, str],
+                    body: dict | None,
+                    *,
+                    operation: str,
+                    timeout: float | None = None,
+                ) -> tuple[int, dict, dict[str, str]]:
+                    endpoint = url.rsplit("/", 1)[-1]
+                    calls.append((endpoint, method, body, dict(headers)))
+                    if endpoint == "claim-device":
+                        return (
+                            200,
+                            {
+                                "success": True,
+                                "data": {
+                                    "mode": "agent_claimed",
+                                    "device_id": "dev-opt-a-1",
+                                    "device_token": "fxt_dev_opt_a_secret_999",
+                                    "credential_version": 1,
+                                    "device_name": "Workstation Option A",
+                                    "claim_status": "guest_claimed",
+                                    "scan_session_id": "scan-opt-a-1",
+                                    "scan_job": {
+                                        "id": "scan-opt-a-1",
+                                        "category_id": "performa",
+                                        "requested_symptoms": ["G01"],
+                                    },
+                                },
+                            },
+                            {},
+                        )
+                    if endpoint == "agent-update-job":
+                        return 200, {"updated": True}, {}
+                    if endpoint == "submit-telemetry":
+                        if mode["offline_telemetry"]:
+                            raise CloudNetworkError(
+                                "Timeout",
+                                operation=operation,
+                                endpoint="/functions/v1/submit-telemetry",
+                            )
+                        return (
+                            201,
+                            {
+                                "success": True,
+                                "data": {
+                                    "report_id": "diag-opt-a-1",
+                                    "scan_session_id": (body or {}).get("scan_session_id"),
+                                    "risk_level": "tinggi",
+                                    "matched_rules": [{"rule_id": "R13"}],
+                                    "synced_at": "2026-12-11T09:00:00+00:00",
+                                },
+                            },
+                            {},
+                        )
+                    return 404, {"success": False, "error": {"code": "NOT_FOUND", "message": "Not found"}}, {}
+
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                claim_token = "fxt_claim_web_valid_token_987654321"
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"HOME": tmp_dir, "USERPROFILE": tmp_dir, "LOCALAPPDATA": tmp_dir},
+                        clear=False,
+                    ),
+                    patch("agent.credentials._win_read_generic_credential", return_value=None),
+                    patch("agent.credentials._win_write_generic_credential", return_value=False),
+                    patch("agent.credentials._win_delete_generic_credential", return_value=False),
+                    patch.object(CloudSyncClient, "_request_with_meta", option_a_transport),
+                    patch("sys.stdout", stdout_buf),
+                    patch("sys.stderr", stderr_buf),
+                ):
+                    exit_ok = agent_main(["--no-pause", "--claim-uri", f"fixit://claim?token={claim_token}"])
+
+                self.assertEqual(exit_ok, 0)
+                out_text = stdout_buf.getvalue()
+                self.assertNotIn("fxt_dev_opt_a_secret_999", out_text)
+                self.assertIn('"claimed": true', out_text)
+                self.assertIn('"report_id": "diag-opt-a-1"', out_text)
+                self.assertIn('"risk_level": "tinggi"', out_text)
+                self.assertIn('"queued_offline": false', out_text)
+
+                endpoints_called = [c[0] for c in calls]
+                self.assertEqual(
+                    endpoints_called,
+                    ["claim-device", "agent-update-job", "agent-update-job", "submit-telemetry"],
+                )
+                self.assertEqual(calls[1][2]["status"], "collecting")
+                self.assertEqual(calls[2][2]["status"], "uploading")
+                submit_body = calls[3][2]
+                assert submit_body is not None
+                self.assertEqual(submit_body["schema_version"], "1.0")
+                self.assertEqual(submit_body["scan_session_id"], "scan-opt-a-1")
+                self.assertEqual(submit_body["user_symptoms"], ["G01"])
+                self.assertIn("X-Idempotency-Key", calls[3][3])
+
+                # Offline queue + flush_pending recovery for telemetry_scan records
+                mode["offline_telemetry"] = True
+                calls.clear()
+                stdout_off = io.StringIO()
+                stderr_off = io.StringIO()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"HOME": tmp_dir, "USERPROFILE": tmp_dir, "LOCALAPPDATA": tmp_dir},
+                        clear=False,
+                    ),
+                    patch("agent.credentials._win_read_generic_credential", return_value=None),
+                    patch("agent.credentials._win_write_generic_credential", return_value=False),
+                    patch("agent.credentials._win_delete_generic_credential", return_value=False),
+                    patch.object(CloudSyncClient, "_request_with_meta", option_a_transport),
+                    patch("sys.stdout", stdout_off),
+                    patch("sys.stderr", stderr_off),
+                ):
+                    exit_offline = agent_main(["--no-pause", "--claim", claim_token])
+
+                self.assertEqual(exit_offline, 0)
+                self.assertIn('"queued_offline": true', stdout_off.getvalue())
+
+                data_dir = (
+                    Path(tmp_dir) / "FixItDiagnosticAgent"
+                    if os.name == "nt"
+                    else Path(tmp_dir) / ".fixit-agent"
+                )
+                store = LocalDiagnosisStore(data_dir / "agent_sync.db")
+                creds = AgentCredentialStore(
+                    storage_path=data_dir / "credentials.json",
+                    use_windows_keyring=False,
+                )
+                self.assertEqual(store.get_sync_summary()["unsynced_total"], 1)
+
+                mode["offline_telemetry"] = False
+                retry_client = CloudSyncClient(
+                    store=store,
+                    credential_store=creds,
+                    supabase_publishable_key="sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                )
+                self.addCleanup(retry_client.close)
+                with patch.object(CloudSyncClient, "_request_with_meta", option_a_transport):
+                    flush_res = retry_client.flush_pending(limit=10, force_retry_failed=True)
+                self.assertEqual(flush_res["synced"], 1)
+                self.assertEqual(store.get_sync_summary()["unsynced_total"], 0)
+        finally:
+            for handler in list(agent_logger.handlers):
+                handler.close()
+                agent_logger.removeHandler(handler)
+            for handler in prev_handlers:
+                agent_logger.addHandler(handler)
+            agent_logger.setLevel(prev_level)
+            agent_logger.propagate = prev_propagate
+
+    def test_18_execute_claimed_job_option_a_lifecycle_and_option_a_error_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = LocalDiagnosisStore(tmp_path / "opt_a_job.db")
+            creds = AgentCredentialStore(storage_path=tmp_path / "creds.json", use_windows_keyring=False)
+            creds.save(
+                {
+                    "device_id": "dev-job-a",
+                    "device_uuid": "44444444-5555-4666-8777-888888888888",
+                    "device_token": "fxt_dev_job_token_123",
+                    "credential_version": 1,
+                    "cloud_api_url": "https://demo.supabase.co/functions/v1",
+                    "device_name": "Job Option A PC",
+                }
+            )
+            statuses: list[str] = []
+            submitted_payloads: list[dict] = []
+
+            def job_transport(
+                url: str,
+                _method: str,
+                _headers: dict[str, str],
+                body: dict | None,
+                _timeout: float,
+            ) -> tuple[int, dict]:
+                endpoint = url.rsplit("/", 1)[-1]
+                if endpoint == "agent-update-job":
+                    statuses.append(str((body or {}).get("status")))
+                    return 200, {"updated": True},
+                if endpoint == "submit-telemetry":
+                    submitted_payloads.append(dict(body or {}))
+                    return 201, {
+                        "success": True,
+                        "data": {
+                            "report_id": "rep-job-1",
+                            "risk_level": "sedang",
+                            "matched_rules": [{"rule_id": "R19"}],
+                            "synced_at": "2026-12-11T09:05:00+00:00",
+                        },
+                    }
+                return 422, {
+                    "success": False,
+                    "error": {
+                        "code": "INVALID_TELEMETRY",
+                        "message": "Bagian telemetri cpu tidak valid.",
+                    },
+                }
+
+            client = CloudSyncClient(
+                store=store,
+                credential_store=creds,
+                transport=job_transport,
+                supabase_publishable_key="sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+            )
+            self.addCleanup(client.close)
+
+            collector = HardwareCollector(min_interval_seconds=0.1)
+            ok = execute_claimed_job(
+                {"id": "scan-job-99", "category_id": "jaringan", "requested_symptoms": ["G14"]},
+                collector=collector,
+                local_store=store,
+                sync_client=client,
+                device_id="dev-job-a",
+                logger=logging.getLogger("test.opt_a.job"),
+            )
+            self.assertTrue(ok)
+            self.assertEqual(statuses, ["collecting", "uploading"])
+            self.assertEqual(len(submitted_payloads), 1)
+            self.assertEqual(submitted_payloads[0]["scan_session_id"], "scan-job-99")
+            self.assertEqual(store.get_sync_summary()["synced"], 1)
 
 
 if __name__ == "__main__":

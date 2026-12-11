@@ -165,11 +165,20 @@ export async function verifyDeviceCredential(
   };
 }
 
-export async function verifyGuestSession(
+export interface AuthenticatedGuestSessionAny {
+  session_id: string;
+  device_id: string | null;
+  pending_scan_session_id: string | null;
+  realtime_topic: string;
+  expires_at: string;
+  device: AuthenticatedGuestSession['device'] | null;
+}
+
+export async function verifyGuestSessionOptionalDevice(
   req: Request,
   serviceClient: SupabaseClient,
   tokenOverride?: string | null,
-): Promise<AuthenticatedGuestSession | null> {
+): Promise<AuthenticatedGuestSessionAny | null> {
   const token = (tokenOverride ?? extractGuestSessionToken(req) ?? '').trim();
   if (!token || !token.startsWith('fxt_guest_')) {
     return null;
@@ -178,7 +187,7 @@ export async function verifyGuestSession(
   const tokenHash = await sha256Hex(token, true);
   const {data: session, error: sessErr} = await serviceClient
     .from('guest_device_sessions')
-    .select('id, device_id, realtime_topic, expires_at, revoked_at')
+    .select('id, device_id, pending_scan_session_id, realtime_topic, expires_at, revoked_at')
     .eq('session_token_hash', tokenHash)
     .is('revoked_at', null)
     .maybeSingle();
@@ -191,27 +200,50 @@ export async function verifyGuestSession(
     return null;
   }
 
-  const {data: device, error: devErr} = await serviceClient
-    .from('devices')
-    .select(
-      'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, claim_status, is_online, heartbeat_timeout_seconds, paired_at, claimed_at, last_seen_at, last_sync_at, latest_telemetry, latest_telemetry_at, revoked_at, created_at',
-    )
-    .eq('id', session.device_id)
-    .is('revoked_at', null)
-    .neq('device_status', 'revoked')
-    .is('user_id', null)
-    .maybeSingle();
+  let deviceObj: AuthenticatedGuestSession['device'] | null = null;
+  if (session.device_id) {
+    const {data: device, error: devErr} = await serviceClient
+      .from('devices')
+      .select(
+        'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, claim_status, is_online, heartbeat_timeout_seconds, paired_at, claimed_at, last_seen_at, last_sync_at, latest_telemetry, latest_telemetry_at, revoked_at, created_at',
+      )
+      .eq('id', session.device_id)
+      .is('revoked_at', null)
+      .neq('device_status', 'revoked')
+      .is('user_id', null)
+      .maybeSingle();
 
-  if (devErr || !device) {
-    return null;
+    if (devErr || !device) {
+      return null;
+    }
+    deviceObj = device as AuthenticatedGuestSession['device'];
   }
 
   return {
     session_id: session.id,
-    device_id: session.device_id,
+    device_id: session.device_id ?? null,
+    pending_scan_session_id: session.pending_scan_session_id ?? null,
     realtime_topic: session.realtime_topic,
     expires_at: session.expires_at,
-    device: device as AuthenticatedGuestSession['device'],
+    device: deviceObj,
+  };
+}
+
+export async function verifyGuestSession(
+  req: Request,
+  serviceClient: SupabaseClient,
+  tokenOverride?: string | null,
+): Promise<AuthenticatedGuestSession | null> {
+  const resolved = await verifyGuestSessionOptionalDevice(req, serviceClient, tokenOverride);
+  if (!resolved || !resolved.device_id || !resolved.device) {
+    return null;
+  }
+  return {
+    session_id: resolved.session_id,
+    device_id: resolved.device_id,
+    realtime_topic: resolved.realtime_topic,
+    expires_at: resolved.expires_at,
+    device: resolved.device,
   };
 }
 
@@ -238,6 +270,30 @@ export async function notifyGuestDeviceSessions(
         await ch.httpSend(eventName, {device_id: deviceId, ts: nowIso});
       }),
     );
+  } catch {
+    // Non-fatal realtime broadcast nudge
+  }
+}
+
+export async function notifyGuestSessionById(
+  serviceClient: SupabaseClient,
+  guestSessionId: string,
+  eventName = 'job_updated',
+  extraPayload: Record<string, unknown> = {},
+): Promise<void> {
+  try {
+    const nowIso = new Date().toISOString();
+    const {data: session} = await serviceClient
+      .from('guest_device_sessions')
+      .select('realtime_topic')
+      .eq('id', guestSessionId)
+      .is('revoked_at', null)
+      .gt('expires_at', nowIso)
+      .maybeSingle();
+
+    if (!session?.realtime_topic) return;
+    const ch = serviceClient.channel(session.realtime_topic);
+    await ch.httpSend(eventName, {...extraPayload, ts: nowIso});
   } catch {
     // Non-fatal realtime broadcast nudge
   }

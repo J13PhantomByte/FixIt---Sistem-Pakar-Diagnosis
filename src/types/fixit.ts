@@ -4,8 +4,20 @@ export type OsFamily = 'windows' | 'macos' | 'linux';
 
 export type SensorStatus = 'normal' | 'warning' | 'critical' | 'unsupported' | 'unknown';
 
+export type RiskLevel = 'kritis' | 'tinggi' | 'sedang' | 'rendah' | 'unknown';
+
 export type DiagnosisJobStatus =
-  'pending' | 'claimed' | 'running' | 'completed' | 'failed' | 'expired' | 'cancelled';
+  | 'pending'
+  | 'waiting_for_agent'
+  | 'claimed'
+  | 'collecting'
+  | 'uploading'
+  | 'processing'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'expired'
+  | 'cancelled';
 
 export interface Category {
   id: string;
@@ -53,6 +65,23 @@ export interface MatchedRule {
   derived_fact: string;
 }
 
+export interface DetectedFact {
+  fact_id: string;
+  label: string;
+  source: 'telemetry' | 'user_input' | 'derived';
+  component?: string;
+  observed?: string;
+  threshold?: string;
+  status?: 'critical' | 'warning' | 'info';
+}
+
+export interface RecommendationItem {
+  rule_id: string;
+  title: string;
+  priority: 'tinggi' | 'sedang' | 'rendah' | string;
+  steps: string[];
+}
+
 export interface DiagnosisResponse {
   diagnosis_id?: string | null;
   timestamp?: string | null;
@@ -60,13 +89,18 @@ export interface DiagnosisResponse {
   created_at: string | null;
   source_type?: string;
   status: 'full_match' | 'partial_match' | 'no_match' | 'no_valid_symptoms';
+  risk_level?: RiskLevel | null;
+  engine_version?: string | null;
+  engine_source?: string | null;
   category_id: string | null;
   selected_symptoms: SymptomRef[];
   unknown_symptoms: string[];
   collected_facts?: string[];
+  detected_facts?: DetectedFact[];
   evidence?: EvidenceItem[];
   unsupported_sensors?: string[];
   matched_rules: MatchedRule[];
+  recommendations?: RecommendationItem[];
   inference_trace: string[];
   formula_explanation: string;
   summary_message: string;
@@ -307,20 +341,48 @@ export interface CloudPairingCodeResponse {
 export interface DiagnosisJob {
   id: string;
   user_id: string | null;
-  device_id: string;
+  device_id: string | null;
+  guest_session_id?: string | null;
   category_id: string | null;
   requested_symptoms: string[];
   status: DiagnosisJobStatus;
   requested_at: string;
   claimed_at: string | null;
   started_at: string | null;
+  telemetry_received_at?: string | null;
+  processing_started_at?: string | null;
   completed_at: string | null;
   expires_at: string;
   result_id: string | null;
   error_code: string | null;
   error_message: string | null;
+  engine_version?: string | null;
+  knowledge_base_version?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface CreateScanResponse {
+  scan_session_id: string;
+  status: DiagnosisJobStatus;
+  device_id: string | null;
+  category_id: string | null;
+  requested_symptoms: string[];
+  requested_at: string;
+  expires_at: string;
+  claim_token: string | null;
+  claim_uri: string | null;
+  claim_expires_at: string | null;
+  guest_session_token: string | null;
+  realtime_topic: string | null;
+  job: DiagnosisJob;
+}
+
+export interface ScanStatusResponse {
+  scan_session: DiagnosisJob;
+  device: CloudDevice | null;
+  report: CloudDiagnosisDetail | null;
+  server_time: string;
 }
 
 export interface CloudSyncStatusResponse {
@@ -342,6 +404,9 @@ export interface CloudDiagnosisSummary {
   category_id: string | null;
   source_type: string;
   status: string;
+  risk_level?: RiskLevel | null;
+  engine_version?: string | null;
+  engine_source?: string | null;
   agent_version: string | null;
   knowledge_base_version: string | null;
   symptom_count: number;
@@ -360,6 +425,8 @@ export interface CloudDiagnosisDetail extends CloudDiagnosisSummary {
   diagnosis_id: string;
   unknown_symptoms: string[];
   collected_facts: string[];
+  detected_facts?: DetectedFact[];
+  recommendations?: RecommendationItem[];
   evidence: EvidenceItem[];
   unsupported_sensors: string[];
   telemetry_snapshot: HardwareSnapshot | null;

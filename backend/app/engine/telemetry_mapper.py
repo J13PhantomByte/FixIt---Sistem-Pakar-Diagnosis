@@ -215,22 +215,25 @@ def extract_facts_from_telemetry(telemetry: dict[str, Any]) -> dict[str, Any]:
 
     net_connected = network.get("connected")
     active_adapter = network.get("active_adapter")
-    if net_connected is False:
-        add_fact(
-            "T12",
-            "Jaringan",
-            "Koneksi jaringan berstatus terputus",
-            "connected == false",
-            "warning",
-        )
-        if not active_adapter:
+    if isinstance(net_connected, bool):
+        if net_connected is False:
             add_fact(
-                "T14",
+                "T12",
                 "Jaringan",
-                "Tidak ada adapter jaringan aktif",
-                "active_adapter == null",
+                "Koneksi jaringan berstatus terputus",
+                "connected == false",
                 "warning",
             )
+            if not active_adapter:
+                add_fact(
+                    "T14",
+                    "Jaringan",
+                    "Tidak ada adapter jaringan aktif",
+                    "active_adapter == null",
+                    "warning",
+                )
+    else:
+        unsupported_sensors.append("Status Koneksi Jaringan")
 
     return {
         "fact_ids": fact_ids,

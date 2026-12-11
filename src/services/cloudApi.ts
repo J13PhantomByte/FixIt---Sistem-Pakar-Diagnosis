@@ -9,6 +9,8 @@ import type {
   CloudPairingCodeResponse,
   CloudSyncStatusResponse,
   CloudUser,
+  CreateScanResponse,
+  DetectedFact,
   DiagnosisJob,
   DiagnosisResponse,
   EvidenceItem,
@@ -16,6 +18,9 @@ import type {
   HardwareSnapshot,
   LinkDeviceResponse,
   MatchedRule,
+  RecommendationItem,
+  RiskLevel,
+  ScanStatusResponse,
   SymptomRef,
 } from '../types/fixit';
 import {ApiError} from './api';
@@ -50,6 +55,35 @@ async function resolveBearerToken(
     throw new ApiError('Sesi login Supabase tidak ditemukan atau telah berakhir.', 401);
   }
   return tok;
+}
+
+function extractEdgeErrorMessage(data: unknown, status: number): string {
+  if (data && typeof data === 'object') {
+    const record = data as Record<string, unknown>;
+    if (record.error && typeof record.error === 'object') {
+      const errObj = record.error as Record<string, unknown>;
+      if (typeof errObj.message === 'string' && errObj.message.trim()) {
+        return errObj.message.trim();
+      }
+    }
+    if (typeof record.detail === 'string' && record.detail.trim()) {
+      return record.detail.trim();
+    }
+  }
+  return `Permintaan Edge Function gagal dengan kode HTTP ${status}.`;
+}
+
+function unwrapOptionAData<T>(data: unknown): T {
+  if (
+    data &&
+    typeof data === 'object' &&
+    'success' in data &&
+    (data as {success?: unknown}).success === true &&
+    'data' in data
+  ) {
+    return (data as {data: T}).data;
+  }
+  return data as T;
 }
 
 async function callEdgeFunction<T>(
@@ -99,17 +133,10 @@ async function callEdgeFunction<T>(
   }
 
   if (!response.ok) {
-    const detail =
-      data &&
-      typeof data === 'object' &&
-      'detail' in data &&
-      typeof (data as {detail: unknown}).detail === 'string'
-        ? (data as {detail: string}).detail
-        : `Permintaan Edge Function gagal dengan kode HTTP ${response.status}.`;
-    throw new ApiError(detail, response.status);
+    throw new ApiError(extractEdgeErrorMessage(data, response.status), response.status);
   }
 
-  return data as T;
+  return unwrapOptionAData<T>(data);
 }
 
 async function callPublicOrGuestEdgeFunction<T>(
@@ -166,17 +193,10 @@ async function callPublicOrGuestEdgeFunction<T>(
   }
 
   if (!response.ok) {
-    const detail =
-      data &&
-      typeof data === 'object' &&
-      'detail' in data &&
-      typeof (data as {detail: unknown}).detail === 'string'
-        ? (data as {detail: string}).detail
-        : `Permintaan Edge Function gagal dengan kode HTTP ${response.status}.`;
-    throw new ApiError(detail, response.status);
+    throw new ApiError(extractEdgeErrorMessage(data, response.status), response.status);
   }
 
-  return data as T;
+  return unwrapOptionAData<T>(data);
 }
 
 export function isDeviceOnline(
@@ -251,6 +271,49 @@ export function claimDeviceToken(
     method: 'POST',
     bearerToken: accessToken,
     body: {claim_token: claimToken.trim()},
+  });
+}
+
+export function createScanSession(
+  params: {
+    deviceId?: string | null;
+    categoryId?: string | null;
+    symptomIds?: string[];
+    preferClaim?: boolean;
+    accessToken?: string | null;
+    guestSessionToken?: string | null;
+  } = {},
+): Promise<CreateScanResponse> {
+  const cleanSymptoms = Array.from(
+    new Set(
+      (params.symptomIds ?? [])
+        .map((id) => id.trim().toUpperCase())
+        .filter((id) => /^[GT]\d{2}$/.test(id)),
+    ),
+  ).slice(0, 15);
+
+  return callPublicOrGuestEdgeFunction<CreateScanResponse>('create-scan', {
+    method: 'POST',
+    bearerToken: params.accessToken,
+    guestSessionToken: params.guestSessionToken,
+    body: {
+      device_id: params.deviceId?.trim() || null,
+      category_id: params.categoryId?.trim() || null,
+      symptom_ids: cleanSymptoms,
+      prefer_claim: Boolean(params.preferClaim),
+    },
+  });
+}
+
+export function fetchScanStatus(
+  scanSessionId: string,
+  options: {accessToken?: string | null; guestSessionToken?: string | null} = {},
+): Promise<ScanStatusResponse> {
+  return callPublicOrGuestEdgeFunction<ScanStatusResponse>('get-scan-status', {
+    method: 'POST',
+    bearerToken: options.accessToken,
+    guestSessionToken: options.guestSessionToken,
+    body: {scan_session_id: scanSessionId.trim()},
   });
 }
 
@@ -605,6 +668,11 @@ interface RawDiagnosisHeader {
   top_conclusion: string | null;
   agent_version: string | null;
   knowledge_base_version: string | null;
+  risk_level?: RiskLevel | null;
+  detected_facts?: DetectedFact[] | null;
+  recommendations?: RecommendationItem[] | null;
+  engine_version?: string | null;
+  engine_source?: string | null;
   collected_facts: string[] | null;
   evidence: EvidenceItem[] | null;
   unsupported_sensors: string[] | null;
@@ -668,6 +736,9 @@ export async function fetchCloudDiagnoses(
       top_conclusion,
       agent_version,
       knowledge_base_version,
+      risk_level,
+      engine_version,
+      engine_source,
       diagnosed_at,
       synced_at,
       created_at,
@@ -709,6 +780,9 @@ export async function fetchCloudDiagnoses(
       category_id: row.category_id,
       source_type: row.source_type,
       status: row.diagnosis_status,
+      risk_level: row.risk_level ?? null,
+      engine_version: row.engine_version ?? null,
+      engine_source: row.engine_source ?? null,
       agent_version: row.agent_version,
       knowledge_base_version: row.knowledge_base_version,
       symptom_count: validSymptoms.length,
@@ -749,6 +823,11 @@ export async function fetchCloudDiagnosisDetail(
       top_conclusion,
       agent_version,
       knowledge_base_version,
+      risk_level,
+      detected_facts,
+      recommendations,
+      engine_version,
+      engine_source,
       collected_facts,
       evidence,
       unsupported_sensors,
@@ -829,12 +908,17 @@ export async function fetchCloudDiagnosisDetail(
     category_id: row.category_id,
     source_type: row.source_type,
     status: row.diagnosis_status,
+    risk_level: row.risk_level ?? null,
+    engine_version: row.engine_version ?? null,
+    engine_source: row.engine_source ?? null,
     agent_version: row.agent_version,
     knowledge_base_version: row.knowledge_base_version,
     symptom_count: validSymptoms.length,
     selected_symptoms: validSymptoms,
     unknown_symptoms: unknownSymptoms,
     collected_facts: row.collected_facts ?? [],
+    detected_facts: row.detected_facts ?? [],
+    recommendations: row.recommendations ?? [],
     evidence: row.evidence ?? [],
     unsupported_sensors: row.unsupported_sensors ?? [],
     telemetry_snapshot: row.telemetry_snapshot ?? null,

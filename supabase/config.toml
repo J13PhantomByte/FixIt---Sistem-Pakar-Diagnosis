@@ -53,3 +53,11 @@ verify_jwt = false
 [functions.link-device-to-account]
 verify_jwt = false
 
+[functions.create-scan]
+verify_jwt = false
+
+[functions.submit-telemetry]
+verify_jwt = false
+
+[functions.get-scan-status]
+verify_jwt = false

@@ -917,3 +917,194 @@ test('subscribeCloudUpdates subscribes to isolated guest broadcast topic and rec
     }
   }
 });
+
+test('cloudApi Option A create-scan, get-scan-status, error envelope & risk/recommendations mapping', async () => {
+  const {createScanSession, fetchScanStatus, fetchCloudDiagnoses, fetchCloudDiagnosisDetail} =
+    await import('./cloudApi.ts');
+
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevKey = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+  process.env.VITE_SUPABASE_URL = 'https://demo.supabase.co';
+  process.env.VITE_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_demo';
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body =
+      typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+    if (url.endsWith('/functions/v1/create-scan')) {
+      if (body.prefer_claim === true) {
+        return jsonResponse({
+          success: true,
+          data: {
+            scan_session_id: 'scan-wait-1',
+            status: 'waiting_for_agent',
+            device_id: null,
+            claim_token: 'fxt_claim_web_token_123456',
+            claim_uri: 'fixit://claim?token=fxt_claim_web_token_123456',
+            claim_expires_at: '2026-12-11T09:00:00Z',
+            guest_session_token: 'fxt_guest_preclaim_123',
+            realtime_topic: 'fixit:guest:scan-wait-1',
+            expires_at: '2026-12-11T10:00:00Z',
+          },
+        });
+      }
+      return jsonResponse({
+        success: true,
+        data: {
+          scan_session_id: 'scan-pending-1',
+          status: 'pending',
+          device_id: 'dev-1',
+          expires_at: '2026-12-11T10:00:00Z',
+        },
+      });
+    }
+
+    if (url.endsWith('/functions/v1/get-scan-status')) {
+      if (headers['X-Guest-Session'] === 'forbidden_tok') {
+        return jsonResponse(
+          {
+            success: false,
+            error: {
+              code: 'SCAN_FORBIDDEN',
+              message: 'Akses ke status pemindaian ini ditolak.',
+            },
+          },
+          403,
+        );
+      }
+      return jsonResponse({
+        success: true,
+        data: {
+          scan_session: {
+            id: 'scan-wait-1',
+            device_id: 'dev-claimed-99',
+            status: 'completed',
+            category_id: 'performa',
+            requested_symptoms: ['G01'],
+            requested_at: '2026-12-11T08:00:00Z',
+            claimed_at: '2026-12-11T08:00:05Z',
+            started_at: '2026-12-11T08:00:06Z',
+            completed_at: '2026-12-11T08:00:10Z',
+            expires_at: '2026-12-11T08:15:00Z',
+            result_id: 'diag-cloud-99',
+            error_code: null,
+            error_message: null,
+          },
+          device: {
+            id: 'dev-claimed-99',
+            device_name: 'Workstation Lab',
+            operating_system: 'Windows 11',
+            hostname: 'LAB-01',
+            claim_status: 'guest_claimed',
+            is_online: true,
+            last_seen_at: '2026-12-11T08:00:10Z',
+          },
+          report: {
+            id: 'diag-cloud-99',
+            diagnosis_id: 'diag-cloud-99',
+            device_id: 'dev-claimed-99',
+            device_name: 'Workstation Lab',
+            device_os_name: 'Windows 11',
+            hostname: 'LAB-01',
+            category_id: 'performa',
+            source_type: 'telemetry',
+            status: 'full_match',
+            risk_level: 'kritis',
+            engine_version: '2.0.0-edge',
+            engine_source: 'edge_function',
+            agent_version: '2.0.0',
+            knowledge_base_version: '2026.12.1',
+            symptom_count: 1,
+            selected_symptoms: [{id: 'G01', label: 'Lambat'}],
+            unknown_symptoms: [],
+            collected_facts: ['T01', 'G02', 'G01'],
+            detected_facts: [
+              {fact_id: 'T01', label: 'CPU >= 85%', source: 'telemetry', status: 'critical'},
+            ],
+            recommendations: [
+              {
+                rule_id: 'R13',
+                title: 'Kelelahan CPU dan Memori Secara Bersamaan',
+                priority: 'kritis',
+                steps: ['Tutup proses berat'],
+              },
+            ],
+            evidence: [],
+            unsupported_sensors: [],
+            telemetry_snapshot: null,
+            matched_rules: [],
+            matched_rule_count: 1,
+            matched_rule_ids: ['R13'],
+            top_conclusion: 'Kelelahan CPU dan Memori Secara Bersamaan',
+            highest_match_pct: 100,
+            inference_trace: ['Langkah 1'],
+            formula_explanation: 'Forward Chaining',
+            summary_message: 'Ditemukan masalah kritis.',
+            diagnosed_at: '2026-12-11T08:00:10Z',
+            synced_at: '2026-12-11T08:00:10Z',
+            created_at: '2026-12-11T08:00:10Z',
+          },
+          server_time: '2026-12-11T08:00:11Z',
+        },
+      });
+    }
+
+    return jsonResponse({detail: 'Not found'}, 404);
+  }) as typeof fetch;
+
+  const {client} = createMockSupabaseClient();
+
+  try {
+    const claimScan = await createScanSession({
+      preferClaim: true,
+      categoryId: 'performa',
+      symptomIds: ['g01', 'INVALID'],
+    });
+    assert.equal(claimScan.status, 'waiting_for_agent');
+    assert.equal(claimScan.claim_uri, 'fixit://claim?token=fxt_claim_web_token_123456');
+    assert.equal(claimScan.guest_session_token, 'fxt_guest_preclaim_123');
+
+    const pendingScan = await createScanSession({
+      deviceId: 'dev-1',
+      accessToken: 'sb_jwt_123',
+      symptomIds: ['G02'],
+    });
+    assert.equal(pendingScan.status, 'pending');
+    assert.equal(pendingScan.device_id, 'dev-1');
+
+    await assert.rejects(
+      () => fetchScanStatus('scan-wait-1', {guestSessionToken: 'forbidden_tok'}),
+      (err: unknown) =>
+        err instanceof ApiError &&
+        err.status === 403 &&
+        err.message === 'Akses ke status pemindaian ini ditolak.',
+    );
+
+    const statusRes = await fetchScanStatus('scan-wait-1', {
+      guestSessionToken: 'fxt_guest_preclaim_123',
+    });
+    assert.equal(statusRes.scan_session.status, 'completed');
+    assert.equal(statusRes.device?.id, 'dev-claimed-99');
+    assert.equal(statusRes.report?.risk_level, 'kritis');
+    assert.equal(statusRes.report?.engine_source, 'edge_function');
+    assert.equal(statusRes.report?.recommendations?.[0]?.rule_id, 'R13');
+
+    const summaries = await fetchCloudDiagnoses('sb_jwt_123', {deviceId: 'dev-1'}, client);
+    assert.equal(summaries.length, 1);
+    const detail = await fetchCloudDiagnosisDetail(
+      'sb_jwt_123',
+      '11111111-1111-4111-8111-111111111111',
+      client,
+    );
+    assert.equal(detail.id, '11111111-1111-4111-8111-111111111111');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+    else process.env.VITE_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
