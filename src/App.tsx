@@ -1,9 +1,11 @@
-import {lazy, Suspense, useCallback, useEffect, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useRef, useState} from 'react';
 import {Navbar} from './components/Navbar';
 import {LandingPage} from './pages/LandingPage';
 import {ApiError, fetchCategories} from './services/api';
 import {getActiveSupabaseSession, subscribeSupabaseAuth} from './services/authService';
-import type {AppRoute, Category, CloudUser} from './types/fixit';
+import {claimDeviceToken, linkGuestDeviceToAccount} from './services/cloudApi';
+import {clearGuestSession, loadGuestSession, saveGuestSession} from './services/guestSession';
+import type {AppRoute, Category, CloudUser, GuestSessionInfo} from './types/fixit';
 
 const DiagnosisPage = lazy(() =>
   import('./pages/DiagnosisPage').then((mod) => ({default: mod.DiagnosisPage})),
@@ -45,6 +47,30 @@ function routeFromHash(): AppRoute {
   return 'beranda';
 }
 
+function extractAndStripClaimToken(): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const rawHash = window.location.hash.replace(/^#/, '');
+  const hashQIdx = rawHash.indexOf('?');
+  const hashRoute = hashQIdx >= 0 ? rawHash.slice(0, hashQIdx) : rawHash;
+  const hashParams = new URLSearchParams(hashQIdx >= 0 ? rawHash.slice(hashQIdx + 1) : '');
+  const searchParams = new URLSearchParams(window.location.search);
+
+  const token = (hashParams.get('claim') ?? searchParams.get('claim') ?? '').trim();
+  if (!token) return null;
+
+  hashParams.delete('claim');
+  searchParams.delete('claim');
+
+  const cleanSearch = searchParams.toString();
+  const cleanHashQuery = hashParams.toString();
+  const resolvedHashRoute = hashRoute || 'agent';
+  const nextHash = `#${resolvedHashRoute}${cleanHashQuery ? `?${cleanHashQuery}` : ''}`;
+  const nextUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${nextHash}`;
+  window.history.replaceState(null, '', nextUrl);
+  return token;
+}
+
 export default function App() {
   const [route, setRoute] = useState<AppRoute>(() => routeFromHash());
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
@@ -54,9 +80,21 @@ export default function App() {
   const [categoriesError, setCategoriesError] = useState<string | null>(null);
   const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
   const [cloudAccessToken, setCloudAccessToken] = useState<string | null>(null);
+  const [authInitialized, setAuthInitialized] = useState<boolean>(false);
+  const [guestSession, setGuestSession] = useState<GuestSessionInfo | null>(null);
+  const [pendingClaimToken, setPendingClaimToken] = useState<string | null>(() => {
+    const tok = extractAndStripClaimToken();
+    return tok;
+  });
+  const [claimingDevice, setClaimingDevice] = useState<boolean>(false);
+  const [claimNotice, setClaimNotice] = useState<string | null>(null);
+  const [claimError, setClaimError] = useState<string | null>(null);
+  const [cloudRefreshNonce, setCloudRefreshNonce] = useState<number>(0);
+
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState<boolean>(
     () => routeFromHash() === 'reset-password',
   );
+  const linkingInProgressRef = useRef<boolean>(false);
 
   const loadCategories = useCallback(async () => {
     setCategoriesLoading(true);
@@ -75,7 +113,18 @@ export default function App() {
 
   useEffect(() => {
     void loadCategories();
+    void loadGuestSession().then((savedGuest) => {
+      if (savedGuest) {
+        setGuestSession(savedGuest);
+      }
+    });
   }, [loadCategories]);
+
+  useEffect(() => {
+    if (pendingClaimToken && route !== 'agent') {
+      setRoute('agent');
+    }
+  }, [pendingClaimToken, route]);
 
   useEffect(() => {
     let mounted = true;
@@ -88,6 +137,7 @@ export default function App() {
         setCloudUser(null);
         setCloudAccessToken(null);
       }
+      setAuthInitialized(true);
     });
 
     const unsub = subscribeSupabaseAuth((event, session) => {
@@ -106,6 +156,7 @@ export default function App() {
         setCloudUser(null);
         setCloudAccessToken(null);
       }
+      setAuthInitialized(true);
     });
 
     return () => {
@@ -114,8 +165,94 @@ export default function App() {
     };
   }, []);
 
+  // Auto-claim device when browser is opened by the Zero-Config Agent
+  useEffect(() => {
+    if (!authInitialized || !pendingClaimToken) return;
+    const tokenToClaim = pendingClaimToken;
+    setPendingClaimToken(null);
+    setClaimingDevice(true);
+    setClaimError(null);
+
+    void claimDeviceToken(tokenToClaim, cloudAccessToken)
+      .then(async (res) => {
+        if (
+          res.mode === 'guest_claimed' &&
+          res.guest_session_token &&
+          res.realtime_topic &&
+          res.expires_at
+        ) {
+          const nextGuest: GuestSessionInfo = {
+            device_id: res.device_id,
+            device_name: res.device_name,
+            guest_session_token: res.guest_session_token,
+            realtime_topic: res.realtime_topic,
+            expires_at: res.expires_at,
+          };
+          await saveGuestSession(nextGuest);
+          setGuestSession(nextGuest);
+          setClaimNotice(
+            `Perangkat "${res.device_name}" terhubung otomatis dalam Mode Tamu. Anda dapat memicu diagnosis, melihat telemetri, atau menautkannya ke akun kapan saja.`,
+          );
+        } else if (res.mode === 'account_linked') {
+          await clearGuestSession();
+          setGuestSession(null);
+          setClaimNotice(
+            `Perangkat "${res.device_name}" berhasil ditautkan otomatis ke akun FixIt Anda.`,
+          );
+          setCloudRefreshNonce((n) => n + 1);
+        }
+      })
+      .catch((err) => {
+        setClaimError(
+          err instanceof ApiError
+            ? err.message
+            : 'Token koneksi otomatis tidak valid atau telah kedaluwarsa. Jalankan ulang Agent atau buka ulang dashboard dari terminal Agent.',
+        );
+      })
+      .finally(() => {
+        setClaimingDevice(false);
+      });
+  }, [authInitialized, pendingClaimToken, cloudAccessToken]);
+
+  // Automatically link active guest device & migrate its history when user signs in
+  useEffect(() => {
+    if (!authInitialized || !cloudAccessToken || !guestSession || linkingInProgressRef.current) {
+      return;
+    }
+    linkingInProgressRef.current = true;
+    void linkGuestDeviceToAccount(cloudAccessToken, {
+      guestSessionToken: guestSession.guest_session_token,
+    })
+      .then(async (res) => {
+        await clearGuestSession();
+        setGuestSession(null);
+        setClaimNotice(
+          `Perangkat "${res.device_name}" dan ${res.migrated_diagnoses_count} riwayat diagnosis berhasil ditautkan ke akun FixIt Anda.`,
+        );
+        setCloudRefreshNonce((n) => n + 1);
+      })
+      .catch(async (err) => {
+        // If guest session was already invalidated/linked elsewhere, clear local vault cleanly
+        if (err instanceof ApiError && err.status === 401) {
+          await clearGuestSession();
+          setGuestSession(null);
+        } else if (err instanceof ApiError) {
+          setClaimError(err.message);
+        }
+      })
+      .finally(() => {
+        linkingInProgressRef.current = false;
+      });
+  }, [authInitialized, cloudAccessToken, guestSession]);
+
   useEffect(() => {
     const onHashChange = () => {
+      const claimTok = extractAndStripClaimToken();
+      if (claimTok) {
+        setPendingClaimToken(claimTok);
+        setRoute('agent');
+        return;
+      }
       const next = routeFromHash();
       if (next === 'reset-password') {
         setPasswordRecoveryMode(true);
@@ -183,6 +320,19 @@ export default function App() {
               onOpenManualDiagnosis={() => handleStartDiagnosis(null)}
               cloudUser={cloudUser}
               cloudAccessToken={cloudAccessToken}
+              guestSession={guestSession}
+              claimingDevice={claimingDevice}
+              claimNotice={claimNotice}
+              claimError={claimError}
+              cloudRefreshNonce={cloudRefreshNonce}
+              onClearClaimFeedback={() => {
+                setClaimNotice(null);
+                setClaimError(null);
+              }}
+              onClearGuestSession={() => {
+                void clearGuestSession();
+                setGuestSession(null);
+              }}
               passwordRecoveryMode={passwordRecoveryMode}
               onClearPasswordRecovery={() => setPasswordRecoveryMode(false)}
               onCloudAuthenticated={(user, token) => {
@@ -205,6 +355,11 @@ export default function App() {
               onOpenTools={() => navigate('alat')}
               cloudUser={cloudUser}
               cloudAccessToken={cloudAccessToken}
+              guestSession={guestSession}
+              onClearGuestSession={() => {
+                void clearGuestSession();
+                setGuestSession(null);
+              }}
               onOpenAgentHub={() => navigate('agent')}
             />
           ) : null}

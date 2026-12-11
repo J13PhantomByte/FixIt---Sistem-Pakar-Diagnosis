@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+import uuid
 
 DEFAULT_CREDENTIAL_TARGET = "FixItDiagnosticAgent/CloudSync"
 _DPAPI_FORMAT_V1 = "windows_dpapi_v1"
@@ -26,6 +27,41 @@ def default_agent_data_dir() -> Path:
         base = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         return base / "FixItDiagnosticAgent"
     return Path.home() / ".fixit-agent"
+
+
+def load_or_create_device_uuid(identity_path: Path | None = None) -> str:
+    """Memuat UUID persisten perangkat atau membuat UUID v4 baru secara otomatis."""
+    target = identity_path or (default_agent_data_dir() / "device_identity.json")
+    if target.exists():
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8"))
+            raw_uuid = parsed.get("device_uuid") if isinstance(parsed, dict) else None
+            if isinstance(raw_uuid, str) and raw_uuid.strip():
+                validated = str(uuid.UUID(raw_uuid.strip()))
+                return validated
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+
+    new_uuid = str(uuid.uuid4())
+    payload = json.dumps({"device_uuid": new_uuid}, ensure_ascii=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    else:
+        target.write_text(payload, encoding="utf-8")
+    return new_uuid
 
 
 def _win_dpapi_protect(plaintext: bytes, entropy: bytes | None = None) -> bytes | None:
@@ -262,9 +298,12 @@ class AgentCredentialStore:
         """Menyimpan kredensial device pairing dan mengembalikan backend penyimpanan yang dipakai."""
         clean_payload = {
             "device_id": str(credentials.get("device_id", "")),
+            "device_uuid": str(credentials.get("device_uuid", "")),
             "device_token": str(credentials.get("device_token", "")),
+            "credential_version": int(credentials.get("credential_version") or 1),
             "cloud_api_url": str(credentials.get("cloud_api_url", "")).rstrip("/"),
             "device_name": str(credentials.get("device_name", "")),
+            "claim_status": str(credentials.get("claim_status", "")),
             "user_email": str(credentials.get("user_email", "")),
             "paired_at": str(credentials.get("paired_at", "")),
         }
@@ -355,6 +394,16 @@ class AgentCredentialStore:
         if not parsed.get("device_id") or not parsed.get("device_token"):
             return None
         return parsed
+
+    def update_token(self, new_token: str, credential_version: int) -> bool:
+        """Memperbarui device_token hasil rotasi dengan mempertahankan metadata perangkat."""
+        current = self.load()
+        if not current:
+            return False
+        current["device_token"] = new_token
+        current["credential_version"] = int(credential_version)
+        self.save(current)
+        return True
 
     def clear(self) -> None:
         """Menghapus seluruh kredensial tersimpan saat perangkat diputus (disconnect)."""

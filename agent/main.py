@@ -1,4 +1,4 @@
-"""Entry point utama FixIt Diagnostic Agent (Aplikasi Terminal Cloud-Connected)."""
+"""Entry point utama FixIt Diagnostic Agent (Zero-Config Terminal Cloud Client)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from typing import Any
+import webbrowser
 
 # Pastikan root repositori ada di sys.path saat dijalankan langsung (`python agent/main.py`)
 if not getattr(sys, "frozen", False):
@@ -23,14 +24,16 @@ if not getattr(sys, "frozen", False):
 
 from agent.autostart import set_windows_autostart  # noqa: E402
 from agent.collectors.collector import HardwareCollector  # noqa: E402
+from agent.config import DEFAULT_WEB_DASHBOARD_URL, resolve_cloud_config  # noqa: E402
+from agent.credentials import load_or_create_device_uuid  # noqa: E402
 from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis  # noqa: E402
 from agent.local_store import LocalDiagnosisStore  # noqa: E402
 from agent.sync_client import (  # noqa: E402
     DEFAULT_CLOUD_API_URL,
     CloudSyncClient,
+    DeviceConflictError,
     compute_poll_backoff,
     redact_secrets,
-    validate_cloud_base_url,
 )
 from agent.version import (  # noqa: E402
     AGENT_NAME,
@@ -63,7 +66,7 @@ def _close_logger_handlers(logger: logging.Logger) -> None:
 
 
 def _setup_logger() -> logging.Logger:
-    """Konfigurasi logger file aman tanpa pernah mencatat kode pairing atau token perangkat."""
+    """Konfigurasi logger file aman tanpa pernah mencatat kode pairing, claim token, atau token perangkat."""
     logger = logging.getLogger("fixit.agent")
     _close_logger_handlers(logger)
     logger.setLevel(logging.INFO)
@@ -87,7 +90,7 @@ def _setup_logger() -> logging.Logger:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="FixIt-Diagnostic-Agent",
-        description=f"{AGENT_NAME} v{AGENT_VERSION} - Klien Terminal Diagnosis Lokal & Cloud HTTPS.",
+        description=f"{AGENT_NAME} v{AGENT_VERSION} - Klien Terminal Diagnosis Otomatis & Cloud HTTPS.",
     )
     parser.add_argument(
         "--self-check",
@@ -98,24 +101,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--pair-cloud",
         type=str,
         default=None,
-        help="Pasangkan Agent ini ke akun FixIt menggunakan kode pairing dari website.",
+        help="(Opsional/Lanjutan) Pasangkan Agent secara manual menggunakan kode pairing akun.",
     )
     parser.add_argument(
         "--cloud-url",
         type=str,
         default=DEFAULT_CLOUD_API_URL,
-        help="URL project Supabase (https://<PROJECT-REF>.supabase.co).",
+        help="Override URL project Supabase (https://<PROJECT-REF>.supabase.co).",
     )
     parser.add_argument(
         "--device-name",
         type=str,
         default=None,
-        help="Nama perangkat kustom saat melakukan pairing cloud.",
+        help="Nama perangkat kustom saat registrasi cloud.",
     )
     parser.add_argument(
         "--disconnect-cloud",
         action="store_true",
         help="Cabut kredensial perangkat di cloud secara permanen dan hapus kredensial lokal.",
+    )
+    parser.add_argument(
+        "--rotate-credential",
+        action="store_true",
+        help="Rotasi kredensial perangkat aktif secara aman tanpa memutus riwayat perangkat.",
+    )
+    parser.add_argument(
+        "--open-dashboard",
+        action="store_true",
+        help="Buat token klaim sementara (bila belum tertaut) dan buka dashboard FixIt di browser.",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Jangan membuka dashboard browser secara otomatis saat startup.",
+    )
+    parser.add_argument(
+        "--skip-initial-scan",
+        action="store_true",
+        help="Lewati pemindaian hardware & diagnosis otomatis awal saat startup.",
     )
     parser.add_argument(
         "--diagnose-now",
@@ -136,7 +159,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--sync-status",
         action="store_true",
-        help="Tampilkan status pairing cloud & antrean diagnosis SQLite lokal sebagai JSON.",
+        help="Tampilkan status registrasi cloud & antrean diagnosis SQLite lokal sebagai JSON.",
     )
     parser.add_argument(
         "--poll-interval",
@@ -163,7 +186,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-pause",
         action="store_true",
-        help="Jangan menahan jendela terminal saat terjadi error startup.",
+        help="Jangan menahan jendela terminal saat terjadi error startup atau membuka browser otomatis.",
     )
     return parser.parse_args(argv)
 
@@ -195,63 +218,76 @@ def _collect_lightweight_device_info(collector: HardwareCollector) -> dict[str, 
         }
 
 
-def _print_startup_header(device_info: dict[str, Any]) -> None:
+def _collect_telemetry_dict(collector: HardwareCollector, force_refresh: bool = False) -> dict[str, Any] | None:
+    try:
+        return collector.collect(force_refresh=force_refresh).to_dict()
+    except Exception:
+        return None
+
+
+def _print_startup_header(device_info: dict[str, Any], device_uuid: str | None = None) -> None:
     print("=" * 72, flush=True)
-    print(f"[INIT] {AGENT_NAME} v{AGENT_VERSION} starting...", flush=True)
+    print(f"[INIT] {AGENT_NAME} v{AGENT_VERSION} starting (Zero-Config Mode)...", flush=True)
     print(
         f"[OK] Loaded Knowledge Base v{KNOWLEDGE_BASE_VERSION} "
         f"({len(RULES)} rules, {len(SYMPTOMS)} symptoms)",
         flush=True,
     )
+    uuid_suffix = f" | ID: {device_uuid[:8]}..." if device_uuid else ""
     print(
         f"[DEVICE] Hostname: {device_info.get('hostname', 'unknown-host')} | "
-        f"OS: {device_info.get('os_name', 'Unknown')}",
+        f"OS: {device_info.get('os_name', 'Unknown')}{uuid_suffix}",
         flush=True,
     )
     print("=" * 72, flush=True)
 
 
-def _interactive_terminal_pair(
-    sync_client: CloudSyncClient,
-    collector: HardwareCollector,
-    default_cloud_url: str,
+def _open_dashboard_with_claim(
+    web_base_url: str,
+    claim_token: str | None,
+    logger: logging.Logger,
+    disabled: bool = False,
 ) -> bool:
-    """Memandu pairing interaktif di jendela terminal apabila Agent dibuka pertama kali tanpa argumen."""
-    print("[CLOUD] Perangkat ini belum dipasangkan ke akun website FixIt.", flush=True)
-    print("        1. Masuk ke website FixIt -> tab 'Agent PC' -> klik 'Buat Kode Pairing Cloud'.", flush=True)
-    print("        2. Masukkan URL Supabase Cloud dan Kode Pairing di bawah ini.", flush=True)
-    print("-" * 72, flush=True)
-
+    """Membuka dashboard website FixIt dengan hash claim token sementara tanpa mencatat token ke log."""
+    if disabled:
+        return False
+    base = (web_base_url or DEFAULT_WEB_DASHBOARD_URL).rstrip("/")
+    url = f"{base}/#agent?claim={claim_token}" if claim_token else f"{base}/#agent"
     try:
-        prompt_url = f"URL Supabase Cloud [{default_cloud_url or 'https://<PROJECT-REF>.supabase.co'}]: "
-        entered_url = input(prompt_url).strip() or default_cloud_url
-        validate_cloud_base_url(entered_url)
-
-        entered_code = input("Kode Pairing (8 karakter): ").strip().upper()
-        if not entered_code:
-            print("[ERR] Kode pairing tidak boleh kosong.", file=sys.stderr, flush=True)
-            return False
-
-        entered_name = input("Nama Perangkat (opsional, Enter untuk default): ").strip() or None
-        snapshot = collector.collect(force_refresh=True)
-        device_info = extract_safe_device_info(snapshot.to_dict())
-        paired = sync_client.pair_device(
-            pairing_code=entered_code,
-            device_info=device_info,
-            cloud_api_url=entered_url,
-            device_name=entered_name,
-        )
-        print(
-            f"[OK] Pairing berhasil! Perangkat '{paired['device_name']}' siap menerima job cloud.",
-            flush=True,
-        )
-        return True
-    except KeyboardInterrupt:
-        print("\n[INFO] Pairing dibatalkan oleh pengguna.", flush=True)
-        return False
+        opened = webbrowser.open(url, new=2)
+        if opened:
+            print(f"[WEB] Dashboard FixIt dibuka otomatis di browser ({base}/#agent).", flush=True)
+            logger.info("Dashboard FixIt dibuka di browser (mode=%s).", "auto_claim" if claim_token else "direct")
+        else:
+            print(f"[WEB] Buka dashboard FixIt di browser: {base}/#agent", flush=True)
+        return bool(opened)
     except Exception as exc:
-        print(f"[ERR] Pairing cloud gagal: {redact_secrets(str(exc))}", file=sys.stderr, flush=True)
+        logger.warning("Gagal membuka browser otomatis: %s", redact_secrets(type(exc).__name__))
+        print(f"[WEB] Buka dashboard FixIt secara manual di: {base}/#agent", flush=True)
         return False
+
+
+def _run_initial_auto_diagnosis(
+    collector: HardwareCollector,
+    local_store: LocalDiagnosisStore,
+    device_id: str | None,
+    logger: logging.Logger,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Menjalankan scan hardware & Forward Chaining otomatis saat Agent dijalankan."""
+    print("[SCAN] Memindai hardware perangkat (CPU, RAM, Disk, Battery, Network, Thermal)...", flush=True)
+    snapshot_dict = collector.collect(force_refresh=True).to_dict()
+    print("[ENGINE] Menjalankan inferensi Forward Chaining lokal...", flush=True)
+    diagnosis = run_local_diagnosis(
+        telemetry=snapshot_dict,
+        device_id=device_id,
+        consent_granted=True,
+    )
+    local_store.save_diagnosis(diagnosis)
+    matched_count = len(diagnosis.get("matched_rules") or [])
+    top_title = diagnosis.get("top_conclusion") or "Sistem dalam batas normal / tidak ada aturan cocok"
+    print(f"[OK] Diagnosis lokal selesai -> {matched_count} aturan cocok ({top_title})", flush=True)
+    logger.info("Diagnosis lokal awal selesai (%d rules matched).", matched_count)
+    return snapshot_dict, diagnosis
 
 
 def execute_claimed_job(
@@ -344,24 +380,68 @@ def run_worker_loop(
     stop_event: threading.Event,
     logger: logging.Logger,
     max_iterations: int | None = None,
+    *,
+    initial_telemetry: dict[str, Any] | None = None,
+    web_url: str = DEFAULT_WEB_DASHBOARD_URL,
+    no_browser: bool = True,
+    pending_device_uuid: str | None = None,
+    pending_cloud_url: str | None = None,
+    device_name: str | None = None,
 ) -> int:
-    """Loop utama worker terminal: heartbeat berkala, polling job, retry offline, dan graceful shutdown."""
+    """Loop utama worker terminal: registrasi otomatis tertunda, heartbeat berkala, polling job, retry offline."""
     creds = sync_client.get_paired_credentials()
-    if not creds:
-        return 1
-
     poll_interval = max(2.0, min(10.0, float(poll_interval_seconds)))
     heartbeat_interval = max(15.0, min(30.0, float(heartbeat_interval_seconds)))
+    browser_opened = False
+
+    if not creds:
+        if not pending_cloud_url or not pending_device_uuid:
+            return 1
+        retry_errors = 0
+        while not stop_event.is_set():
+            try:
+                reg = sync_client.register_anonymous_device(
+                    device_uuid=pending_device_uuid,
+                    device_info=device_info,
+                    cloud_api_url=pending_cloud_url,
+                    device_name=device_name,
+                    telemetry_snapshot=initial_telemetry,
+                    issue_claim_token=not no_browser,
+                )
+                creds = sync_client.get_paired_credentials()
+                print(
+                    f"[CLOUD] Perangkat '{reg['device_name']}' berhasil terdaftar otomatis ke cloud FixIt.",
+                    flush=True,
+                )
+                if reg.get("claim_token") and not no_browser:
+                    browser_opened = _open_dashboard_with_claim(
+                        web_url,
+                        str(reg["claim_token"]),
+                        logger,
+                        disabled=no_browser,
+                    )
+                break
+            except DeviceConflictError as exc:
+                print(f"[ERR] {exc}", file=sys.stderr, flush=True)
+                return 1
+            except Exception as exc:
+                retry_errors += 1
+                logger.warning("Registrasi otomatis tertunda (%s): retrying.", type(exc).__name__)
+                if max_iterations is not None and retry_errors >= max_iterations:
+                    return 0
+                stop_event.wait(timeout=compute_poll_backoff(retry_errors, poll_interval))
+        if not creds:
+            return 0 if stop_event.is_set() else 1
 
     print("[CLOUD] Authenticating with Supabase...", flush=True)
-    hb = sync_client.send_heartbeat(device_info)
+    hb = sync_client.send_heartbeat(device_info, telemetry_snapshot=initial_telemetry)
     if hb.get("revoked"):
         print(
             f"[ERR] Kredensial perangkat ditolak atau telah dicabut ({hb.get('detail', 'unauthorized')}).",
             file=sys.stderr,
             flush=True,
         )
-        print("      Jalankan ulang dengan --pair-cloud <KODE> untuk pairing ulang.", flush=True)
+        print("      Jalankan ulang Agent untuk mendaftarkan perangkat sebagai sesi baru.", flush=True)
         return 1
 
     if hb.get("ok"):
@@ -374,6 +454,17 @@ def run_worker_loop(
             "(Press Ctrl+C to stop)",
             flush=True,
         )
+        if not browser_opened and not no_browser and hb.get("claim_status") == "unclaimed":
+            try:
+                claim_info = sync_client.create_claim_token()
+                browser_opened = _open_dashboard_with_claim(
+                    web_url,
+                    claim_info["claim_token"],
+                    logger,
+                    disabled=no_browser,
+                )
+            except Exception as exc:
+                logger.warning("Gagal meminta token klaim awal: %s", type(exc).__name__)
     else:
         print(
             f"[WARN] Belum dapat terhubung ke cloud ({hb.get('detail', 'offline')}). "
@@ -401,10 +492,11 @@ def run_worker_loop(
                         flush=True,
                     )
 
-            # 2. Kirim heartbeat berkala
+            # 2. Kirim heartbeat & snapshot telemetri berkala
             now_mono = time.monotonic()
             if (now_mono - last_heartbeat_at) >= heartbeat_interval:
-                hb_res = sync_client.send_heartbeat(device_info)
+                live_snapshot = _collect_telemetry_dict(collector, force_refresh=False)
+                hb_res = sync_client.send_heartbeat(device_info, telemetry_snapshot=live_snapshot)
                 last_heartbeat_at = now_mono
                 if hb_res.get("revoked"):
                     print(
@@ -420,7 +512,7 @@ def run_worker_loop(
                 poll_res = sync_client.poll_next_job()
                 if poll_res.get("revoked"):
                     print(
-                        "\n[ERR] Kredensial perangkat dicabut/kedaluwarsa. Lakukan pairing ulang.",
+                        "\n[ERR] Kredensial perangkat dicabut/kedaluwarsa. Jalankan ulang Agent untuk registrasi baru.",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -505,21 +597,47 @@ def main(argv: list[str] | None = None) -> int:
                 _pause_if_frozen_error(args.no_pause)
                 return 1
 
+        if args.rotate_credential:
+            try:
+                rotated = sync_client.rotate_credential()
+                print(json.dumps(rotated, indent=2, ensure_ascii=False))
+                return 0
+            except Exception as exc:
+                print(f"[ERR] Rotasi kredensial gagal: {redact_secrets(str(exc))}", file=sys.stderr)
+                return 1
+
         if args.disconnect_cloud:
             res = sync_client.disconnect_cloud(revoke=True)
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0
 
+        if args.open_dashboard:
+            cfg = resolve_cloud_config(args.cloud_url)
+            creds = sync_client.get_paired_credentials()
+            if not creds:
+                print("[ERR] Perangkat belum terdaftar. Jalankan Agent terlebih dahulu.", file=sys.stderr)
+                return 1
+            try:
+                claim_info = sync_client.create_claim_token()
+                _open_dashboard_with_claim(cfg["web_dashboard_url"], claim_info["claim_token"], logger, disabled=False)
+                return 0
+            except Exception as exc:
+                print(f"[ERR] Gagal membuka dashboard dengan token klaim: {redact_secrets(str(exc))}", file=sys.stderr)
+                return 1
+
         if args.sync_status:
             creds = sync_client.get_paired_credentials()
+            device_uuid = load_or_create_device_uuid()
             print(
                 json.dumps(
                     {
                         "agent_version": AGENT_VERSION,
                         "knowledge_base_version": KNOWLEDGE_BASE_VERSION,
+                        "device_uuid": device_uuid,
                         "cloud_paired": creds is not None,
                         "device_id": creds.get("device_id") if creds else None,
                         "device_name": creds.get("device_name") if creds else None,
+                        "claim_status": creds.get("claim_status") if creds else "unclaimed",
                         "cloud_api_url": creds.get("cloud_api_url") if creds else None,
                         "summary": local_store.get_sync_summary(),
                     },
@@ -560,21 +678,78 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 0
 
-        device_info = _collect_lightweight_device_info(collector)
-        _print_startup_header(device_info)
+        # Zero-Config Startup Flow
+        cfg = resolve_cloud_config(args.cloud_url)
+        cloud_url = cfg["supabase_url"]
+        web_url = cfg["web_dashboard_url"]
+        creds = sync_client.get_paired_credentials()
+        device_uuid = load_or_create_device_uuid()
 
-        if not sync_client.is_cloud_paired():
-            if sys.stdin and sys.stdin.isatty() and not args.no_pause:
-                if not _interactive_terminal_pair(sync_client, collector, args.cloud_url):
-                    _pause_if_frozen_error(args.no_pause)
-                    return 1
-            else:
-                print(
-                    "[ERR] Perangkat belum dipasangkan. Jalankan:\n"
-                    "      FixIt-Diagnostic-Agent.exe --pair-cloud <KODE> --cloud-url https://<PROJECT-REF>.supabase.co",
-                    file=sys.stderr,
+        device_info = _collect_lightweight_device_info(collector)
+        _print_startup_header(device_info, device_uuid=device_uuid)
+
+        if not creds and not cloud_url:
+            print(
+                "[ERR] Konfigurasi cloud Supabase tidak ditemukan pada build ini.\n"
+                "      Atur variabel lingkungan FIXIT_SUPABASE_URL atau jalankan dengan --cloud-url https://<PROJECT-REF>.supabase.co",
+                file=sys.stderr,
+            )
+            _pause_if_frozen_error(args.no_pause)
+            return 1
+
+        initial_telemetry: dict[str, Any] | None = None
+        if not args.skip_initial_scan:
+            initial_telemetry, _ = _run_initial_auto_diagnosis(
+                collector=collector,
+                local_store=local_store,
+                device_id=creds.get("device_id") if creds else None,
+                logger=logger,
+            )
+
+        browser_disabled = bool(args.no_browser or args.no_pause)
+        pending_cloud_url: str | None = None
+
+        if not creds:
+            print("[CLOUD] Mendaftarkan perangkat secara otomatis ke FixIt Cloud (Zero-Config)...", flush=True)
+            try:
+                reg = sync_client.register_anonymous_device(
+                    device_uuid=device_uuid,
+                    device_info=device_info,
+                    cloud_api_url=cloud_url,
+                    device_name=args.device_name,
+                    telemetry_snapshot=initial_telemetry,
+                    issue_claim_token=not browser_disabled,
                 )
+                creds = sync_client.get_paired_credentials()
+                print(
+                    f"[OK] Perangkat '{reg['device_name']}' terdaftar otomatis (backend: {reg['credential_backend']}).",
+                    flush=True,
+                )
+                if local_store.get_sync_summary().get("unsynced_total", 0) > 0:
+                    sync_report = sync_client.flush_pending(limit=10, force_retry_failed=False)
+                    if sync_report.get("synced", 0) > 0:
+                        print(f"[SYNC] {sync_report['synced']} hasil diagnosis awal tersinkronisasi.", flush=True)
+
+                if reg.get("claim_token") and not browser_disabled:
+                    _open_dashboard_with_claim(web_url, str(reg["claim_token"]), logger, disabled=False)
+            except DeviceConflictError as exc:
+                print(f"[ERR] {exc}", file=sys.stderr, flush=True)
+                _pause_if_frozen_error(args.no_pause)
                 return 1
+            except Exception as exc:
+                pending_cloud_url = cloud_url
+                print(
+                    f"[WARN] Belum dapat terhubung ke cloud ({redact_secrets(type(exc).__name__)}). "
+                    "Diagnosis lokal tersimpan aman di SQLite dan registrasi akan dicoba ulang otomatis.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                logger.warning("Registrasi cloud awal ditunda (offline): %s", type(exc).__name__)
+        else:
+            if local_store.get_sync_summary().get("unsynced_total", 0) > 0:
+                sync_report = sync_client.flush_pending(limit=10, force_retry_failed=False)
+                if sync_report.get("synced", 0) > 0:
+                    print(f"[SYNC] {sync_report['synced']} hasil diagnosis lokal tersinkronisasi.", flush=True)
 
         stop_event = threading.Event()
 
@@ -596,6 +771,12 @@ def main(argv: list[str] | None = None) -> int:
             heartbeat_interval_seconds=args.heartbeat_interval,
             stop_event=stop_event,
             logger=logger,
+            initial_telemetry=initial_telemetry,
+            web_url=web_url,
+            no_browser=browser_disabled,
+            pending_device_uuid=device_uuid if pending_cloud_url else None,
+            pending_cloud_url=pending_cloud_url,
+            device_name=args.device_name,
         )
         if exit_code != 0:
             _pause_if_frozen_error(args.no_pause)

@@ -5,12 +5,15 @@ import {
   deleteCloudDiagnosis,
   fetchCloudDiagnoses,
   fetchCloudDiagnosisDetail,
+  fetchGuestDashboardStatus,
+  fetchGuestDiagnosisDetail,
 } from '../services/cloudApi';
 import {subscribeCloudUpdates} from '../services/realtimeClient';
 import type {
   CloudDiagnosisSummary,
   CloudUser,
   DiagnosisResponse,
+  GuestSessionInfo,
   HistoryRecordDetail,
   HistorySummaryItem,
 } from '../types/fixit';
@@ -20,6 +23,8 @@ interface HistoryPageProps {
   onOpenTools: () => void;
   cloudUser?: CloudUser | null;
   cloudAccessToken?: string | null;
+  guestSession?: GuestSessionInfo | null;
+  onClearGuestSession?: () => void;
   onOpenAgentHub?: () => void;
 }
 
@@ -40,10 +45,13 @@ export function HistoryPage({
   onOpenTools,
   cloudUser = null,
   cloudAccessToken = null,
+  guestSession = null,
+  onClearGuestSession,
   onOpenAgentHub,
 }: HistoryPageProps) {
+  const hasCloudOrGuest = Boolean(cloudAccessToken || guestSession);
   const [activeTab, setActiveTab] = useState<'local' | 'cloud'>(
-    cloudAccessToken ? 'cloud' : 'local',
+    hasCloudOrGuest ? 'cloud' : 'local',
   );
   const [items, setItems] = useState<HistorySummaryItem[]>([]);
   const [cloudItems, setCloudItems] = useState<CloudDiagnosisSummary[]>([]);
@@ -62,11 +70,17 @@ export function HistoryPage({
       if (activeTab === 'cloud' && cloudAccessToken) {
         const cloudList = await fetchCloudDiagnoses(cloudAccessToken, {limit: 30});
         setCloudItems(cloudList);
+      } else if (activeTab === 'cloud' && guestSession) {
+        const guestStatus = await fetchGuestDashboardStatus(guestSession.guest_session_token);
+        setCloudItems(guestStatus.diagnoses);
       } else {
         const data = await fetchHistory(30);
         setItems(data);
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && guestSession && !cloudAccessToken) {
+        onClearGuestSession?.();
+      }
       setError(
         err instanceof ApiError
           ? err.message
@@ -75,31 +89,40 @@ export function HistoryPage({
     } finally {
       setLoading(false);
     }
-  }, [activeTab, cloudAccessToken]);
+  }, [activeTab, cloudAccessToken, guestSession, onClearGuestSession]);
 
   useEffect(() => {
     void loadHistory();
   }, [loadHistory]);
 
   useEffect(() => {
-    if (activeTab !== 'cloud' || !cloudAccessToken) return;
+    if (activeTab !== 'cloud' || (!cloudAccessToken && !guestSession)) return;
     return subscribeCloudUpdates({
       enabled: true,
+      guestRealtimeTopic: !cloudAccessToken ? guestSession?.realtime_topic : null,
       onUpdate: () => {
-        void fetchCloudDiagnoses(cloudAccessToken, {limit: 30})
-          .then(setCloudItems)
-          .catch(() => {});
+        if (cloudAccessToken) {
+          void fetchCloudDiagnoses(cloudAccessToken, {limit: 30})
+            .then(setCloudItems)
+            .catch(() => {});
+        } else if (guestSession) {
+          void fetchGuestDashboardStatus(guestSession.guest_session_token)
+            .then((res) => setCloudItems(res.diagnoses))
+            .catch(() => {});
+        }
       },
       pollIntervalMs: 5000,
     });
-  }, [activeTab, cloudAccessToken]);
+  }, [activeTab, cloudAccessToken, guestSession]);
 
   const handleViewDetail = async (recordId: string) => {
     setLoadingDetailId(recordId);
     setActionError(null);
     try {
-      if (activeTab === 'cloud' && cloudAccessToken) {
-        const detail = await fetchCloudDiagnosisDetail(cloudAccessToken, recordId);
+      if (activeTab === 'cloud' && (cloudAccessToken || guestSession)) {
+        const detail = cloudAccessToken
+          ? await fetchCloudDiagnosisDetail(cloudAccessToken, recordId)
+          : await fetchGuestDiagnosisDetail(guestSession!.guest_session_token, recordId);
         setSelectedDetail({
           id: detail.id,
           category_id: detail.category_id,
@@ -215,15 +238,19 @@ export function HistoryPage({
         <div>
           <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
             {activeTab === 'cloud'
-              ? `Supabase PostgreSQL & Realtime${cloudUser ? ` · ${cloudUser.email}` : ''}`
+              ? cloudAccessToken
+                ? `Supabase PostgreSQL & Realtime${cloudUser ? ` · ${cloudUser.email}` : ''}`
+                : guestSession
+                  ? `Mode Tamu · Perangkat ${guestSession.device_name}`
+                  : 'Riwayat Cloud Agent'
               : cloudAccessToken
                 ? `Riwayat Akun Supabase${cloudUser ? ` · ${cloudUser.email}` : ''}`
-                : 'Riwayat Browser Lokal (Mode Tamu)'}
+                : 'Riwayat Browser Lokal (Diagnosis Manual)'}
           </p>
           <h1 className="mt-2 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">Riwayat Diagnosis</h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#CBD5E1]">
-            Daftar sesi diagnosis manual maupun hasil pemindaian lokal dari FixIt Diagnostic Agent
-            yang tersinkron ke akun Supabase Anda.
+            Daftar sesi diagnosis manual maupun hasil pemindaian otomatis dari FixIt Diagnostic
+            Agent pada komputer Anda.
           </p>
           <div className="mt-4 flex flex-wrap gap-2">
             <button
@@ -238,7 +265,7 @@ export function HistoryPage({
                   : 'border border-[#263859] bg-[#111C33] text-[#CBD5E1] hover:border-[#22D3EE]'
               }`}
             >
-              Semua Riwayat Diagnosis
+              Riwayat Diagnosis Manual
             </button>
             <button
               type="button"
@@ -274,14 +301,15 @@ export function HistoryPage({
         </div>
       ) : null}
 
-      {activeTab === 'cloud' && !cloudAccessToken ? (
+      {activeTab === 'cloud' && !cloudAccessToken && !guestSession ? (
         <div className="rounded-xl border border-[#263859] bg-[#111C33] p-8 text-center">
           <h2 className="text-lg font-bold text-[#F8FAFC]">
-            Masuk Akun untuk Melihat Riwayat Cloud
+            Jalankan Agent PC atau Masuk Akun untuk Riwayat Cloud
           </h2>
           <p className="mx-auto mt-2 max-w-md text-sm text-[#94A3B8]">
-            Masuk melalui tab Agent PC agar hasil diagnosis yang disinkronkan dari aplikasi Windows
-            (.exe) tampil otomatis di halaman ini.
+            Unduh dan buka <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code> agar
+            riwayat perangkat ini tampil otomatis dalam Mode Tamu, atau masuk akun untuk riwayat
+            lintas perangkat.
           </p>
           {onOpenAgentHub ? (
             <button
@@ -289,7 +317,7 @@ export function HistoryPage({
               onClick={onOpenAgentHub}
               className="mt-6 inline-flex min-h-[44px] items-center justify-center rounded-lg bg-[#06B6D4] px-5 py-2.5 text-sm font-semibold text-[#04121E] hover:bg-[#22D3EE]"
             >
-              Buka Login & Hub Cloud Agent
+              Buka Hub Agent PC
             </button>
           ) : null}
         </div>
@@ -319,8 +347,8 @@ export function HistoryPage({
           <div className="rounded-xl border border-[#263859] bg-[#111C33] p-8 text-center">
             <h2 className="text-lg font-bold text-[#F8FAFC]">Belum Ada Diagnosis Cloud</h2>
             <p className="mx-auto mt-2 max-w-md text-sm text-[#94A3B8]">
-              Jalankan diagnosis pada aplikasi FixIt Diagnostic Agent (.exe) yang sudah dipairing
-              untuk melihat hasilnya tersinkron otomatis di sini.
+              Jalankan diagnosis pada aplikasi FixIt Diagnostic Agent (.exe) untuk melihat hasilnya
+              tersinkron otomatis di sini.
             </p>
           </div>
         ) : (
@@ -365,15 +393,17 @@ export function HistoryPage({
                   >
                     {loadingDetailId === item.id ? 'Memuat...' : 'Lihat Detail'}
                   </button>
-                  <button
-                    type="button"
-                    disabled={deletingId === item.id}
-                    onClick={() => void handleDelete(item.id)}
-                    aria-label={`Hapus riwayat ${item.top_conclusion ?? item.id}`}
-                    className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#263859] bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0 hover:border-[#FB7185] hover:text-[#FB7185] disabled:opacity-50"
-                  >
-                    {deletingId === item.id ? 'Menghapus...' : 'Hapus'}
-                  </button>
+                  {cloudAccessToken ? (
+                    <button
+                      type="button"
+                      disabled={deletingId === item.id}
+                      onClick={() => void handleDelete(item.id)}
+                      aria-label={`Hapus riwayat ${item.top_conclusion ?? item.id}`}
+                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#263859] bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0 hover:border-[#FB7185] hover:text-[#FB7185] disabled:opacity-50"
+                    >
+                      {deletingId === item.id ? 'Menghapus...' : 'Hapus'}
+                    </button>
+                  ) : null}
                 </div>
               </article>
             ))}

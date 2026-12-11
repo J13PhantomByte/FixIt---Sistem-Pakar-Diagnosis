@@ -15,7 +15,7 @@ from agent.credentials import AgentCredentialStore
 from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis
 from agent.fact_processor import build_local_facts
 from agent.local_store import LocalDiagnosisStore, compute_backoff_seconds
-from agent.sync_client import CloudSyncClient
+from agent.sync_client import CloudSyncClient, DeviceConflictError
 from agent.version import AGENT_VERSION
 from backend.app.knowledge_base.data import KNOWLEDGE_BASE_VERSION
 
@@ -84,13 +84,15 @@ def _sample_high_temp_ram_telemetry() -> dict[str, object]:
 
 
 class MockSupabaseEdgeRouter:
-    """Mensimulasikan 8 Supabase Edge Functions + RLS + FOR UPDATE SKIP LOCKED untuk pengujian E2E lokal."""
+    """Mensimulasikan seluruh Supabase Edge Functions (Zero-Config + Pairing + RLS) untuk pengujian E2E lokal."""
 
     def __init__(self) -> None:
         self.users: dict[str, str] = {"user-a-token": "user-a", "user-b-token": "user-b"}
         self.pairings: dict[str, dict[str, object]] = {}
         self.devices: dict[str, dict[str, object]] = {}
         self.device_credentials: dict[str, dict[str, object]] = {}
+        self.device_claim_tokens: dict[str, dict[str, object]] = {}
+        self.guest_sessions: dict[str, dict[str, object]] = {}
         self.jobs: dict[str, dict[str, object]] = {}
         self.diagnoses: dict[str, dict[str, object]] = {}
         self.idempotency_index: dict[tuple[str, str], str] = {}
@@ -151,6 +153,20 @@ class MockSupabaseEdgeRouter:
             return None
         return device
 
+    def _authenticate_guest(self, guest_token: str | None) -> tuple[dict[str, object], dict[str, object]] | None:
+        if not guest_token or not guest_token.strip().startswith("fxt_guest_"):
+            return None
+        token_hash = self._hash_secret(guest_token.strip())
+        sess = self.guest_sessions.get(token_hash)
+        if not sess or sess.get("revoked_at") is not None:
+            return None
+        device = self.devices.get(str(sess["device_id"]))
+        if not device or device["device_status"] == "revoked":
+            return None
+        if device.get("user_id") is not None or device.get("claim_status") == "account_linked":
+            return None
+        return sess, device
+
     def handle_http(
         self,
         url: str,
@@ -205,6 +221,243 @@ class MockSupabaseEdgeRouter:
                 "heartbeat_interval_seconds": 20.0,
             }
 
+        if url.endswith("/functions/v1/agent-register-anonymous-device") and method == "POST":
+            payload = body or {}
+            device_uuid = str(payload.get("device_uuid") or "").strip().lower()
+            if not device_uuid:
+                return 400, {"detail": "device_uuid tidak valid."}
+            for existing in self.devices.values():
+                if existing.get("device_uuid") == device_uuid and existing["device_status"] != "revoked":
+                    return 409, {"detail": "Perangkat dengan UUID ini sudah terdaftar aktif."}
+
+            device_id = str(uuid.uuid4())
+            device_token = f"fxt_dev_{secrets.token_urlsafe(24)}"
+            token_hash = self._hash_secret(device_token)
+            self.devices[device_id] = {
+                "id": device_id,
+                "user_id": None,
+                "device_uuid": device_uuid,
+                "device_name": payload.get("device_name") or payload.get("hostname") or "FixIt Windows PC",
+                "operating_system": payload.get("operating_system") or "Windows",
+                "os_family": payload.get("os_family") or "windows",
+                "hostname": payload.get("hostname") or "FIXIT-PC",
+                "processor_name": payload.get("processor_name") or "",
+                "agent_version": payload.get("agent_version") or AGENT_VERSION,
+                "device_status": "active",
+                "claim_status": "unclaimed",
+                "is_online": True,
+                "latest_telemetry": payload.get("telemetry_snapshot"),
+            }
+            self.device_credentials[token_hash] = {
+                "device_id": device_id,
+                "credential_version": 1,
+                "revoked_at": None,
+            }
+            claim_token = None
+            if payload.get("issue_claim_token", True):
+                claim_token = f"fxt_claim_{secrets.token_urlsafe(24)}"
+                self.device_claim_tokens[self._hash_secret(claim_token)] = {
+                    "device_id": device_id,
+                    "used_at": None,
+                }
+            return 201, {
+                "device_id": device_id,
+                "device_uuid": device_uuid,
+                "device_token": device_token,
+                "credential_version": 1,
+                "device_name": self.devices[device_id]["device_name"],
+                "claim_status": "unclaimed",
+                "claim_token": claim_token,
+                "claim_expires_at": "2026-12-10T08:05:00+00:00" if claim_token else None,
+                "paired_at": "2026-12-10T08:00:00+00:00",
+                "poll_interval_seconds": 2.5,
+                "heartbeat_interval_seconds": 20.0,
+            }
+
+        if url.endswith("/functions/v1/agent-create-claim-token") and method == "POST":
+            device = self._authenticate_device(auth_header)
+            if not device:
+                return 401, {"detail": "Token perangkat tidak valid."}
+            for tok in self.device_claim_tokens.values():
+                if tok["device_id"] == device["id"] and tok["used_at"] is None:
+                    tok["used_at"] = "invalidated"
+            claim_token = f"fxt_claim_{secrets.token_urlsafe(24)}"
+            self.device_claim_tokens[self._hash_secret(claim_token)] = {
+                "device_id": device["id"],
+                "used_at": None,
+            }
+            return 200, {
+                "device_id": device["id"],
+                "claim_token": claim_token,
+                "expires_in_seconds": 300,
+                "claim_status": device.get("claim_status", "unclaimed"),
+            }
+
+        if url.endswith("/functions/v1/agent-rotate-credential") and method == "POST":
+            device = self._authenticate_device(auth_header)
+            if not device or not auth_header:
+                return 401, {"detail": "Token perangkat tidak valid."}
+            old_hash = self._hash_secret(auth_header[7:].strip())
+            old_cred = self.device_credentials[old_hash]
+            old_cred["revoked_at"] = "2026-12-10T08:05:00+00:00"
+            next_version = int(old_cred.get("credential_version", 1)) + 1
+            new_token = f"fxt_dev_{secrets.token_urlsafe(24)}"
+            self.device_credentials[self._hash_secret(new_token)] = {
+                "device_id": device["id"],
+                "credential_version": next_version,
+                "revoked_at": None,
+            }
+            return 200, {
+                "device_id": device["id"],
+                "device_token": new_token,
+                "credential_version": next_version,
+                "rotated_at": "2026-12-10T08:05:00+00:00",
+            }
+
+        if url.endswith("/functions/v1/claim-device") and method == "POST":
+            raw_claim = str((body or {}).get("claim_token") or "").strip()
+            claim_row = self.device_claim_tokens.get(self._hash_secret(raw_claim))
+            if not claim_row or claim_row["used_at"] is not None:
+                return 401, {"detail": "Token klaim tidak valid atau sudah digunakan."}
+            device = self.devices.get(str(claim_row["device_id"]))
+            if not device or device["device_status"] == "revoked":
+                return 404, {"detail": "Perangkat tidak ditemukan."}
+
+            if user_id:
+                claim_row["used_at"] = "2026-12-10T08:02:00+00:00"
+                device["user_id"] = user_id
+                device["claim_status"] = "account_linked"
+                for diag in self.diagnoses.values():
+                    if diag["device_id"] == device["id"] and diag["user_id"] is None:
+                        diag["user_id"] = user_id
+                for job in self.jobs.values():
+                    if job["device_id"] == device["id"] and job["user_id"] is None:
+                        job["user_id"] = user_id
+                return 200, {
+                    "mode": "account_linked",
+                    "device_id": device["id"],
+                    "device_name": device["device_name"],
+                    "claim_status": "account_linked",
+                }
+
+            if device.get("user_id") is not None or device.get("claim_status") == "account_linked":
+                return 403, {"detail": "Perangkat ini sudah tertaut ke sebuah akun."}
+
+            claim_row["used_at"] = "2026-12-10T08:02:00+00:00"
+            guest_token = f"fxt_guest_{secrets.token_urlsafe(24)}"
+            topic = f"fixit:guest:{secrets.token_hex(8)}"
+            self.guest_sessions[self._hash_secret(guest_token)] = {
+                "device_id": device["id"],
+                "realtime_topic": topic,
+                "revoked_at": None,
+            }
+            device["claim_status"] = "guest_claimed"
+            return 200, {
+                "mode": "guest_claimed",
+                "device_id": device["id"],
+                "device_name": device["device_name"],
+                "claim_status": "guest_claimed",
+                "guest_session_token": guest_token,
+                "realtime_topic": topic,
+                "expires_at": "2027-01-09T08:02:00+00:00",
+            }
+
+        if url.endswith("/functions/v1/guest-device-hub") and method == "POST":
+            auth_guest = self._authenticate_guest(headers.get("X-Guest-Session"))
+            if not auth_guest:
+                return 401, {"detail": "Sesi tamu tidak valid atau sudah berakhir."}
+            sess, device = auth_guest
+            payload = body or {}
+            action = str(payload.get("action") or "status")
+            if action == "status":
+                dev_jobs = [dict(j) for j in self.jobs.values() if j["device_id"] == device["id"]]
+                dev_diags = [dict(d) for d in self.diagnoses.values() if d["device_id"] == device["id"]]
+                return 200, {
+                    "device": dict(device),
+                    "jobs": dev_jobs,
+                    "diagnoses": dev_diags,
+                    "realtime_topic": sess["realtime_topic"],
+                }
+            if action == "start_diagnosis":
+                job_id = str(uuid.uuid4())
+                self.jobs[job_id] = {
+                    "id": job_id,
+                    "user_id": None,
+                    "device_id": device["id"],
+                    "category_id": payload.get("category_id"),
+                    "requested_symptoms": payload.get("symptom_ids") or [],
+                    "status": "pending",
+                    "result_id": None,
+                }
+                return 201, {"job": dict(self.jobs[job_id])}
+            if action == "diagnosis_detail":
+                diag = self.diagnoses.get(str(payload.get("diagnosis_id") or ""))
+                if not diag or diag["device_id"] != device["id"]:
+                    return 404, {"detail": "Diagnosis tidak ditemukan untuk perangkat tamu ini."}
+                return 200, {"diagnosis": dict(diag)}
+            if action == "cancel_job":
+                job = self.jobs.get(str(payload.get("job_id") or ""))
+                if not job or job["device_id"] != device["id"]:
+                    return 404, {"detail": "Job tidak ditemukan."}
+                job["status"] = "cancelled"
+                return 200, {"cancelled": True, "job": dict(job)}
+            if action == "end_guest_session":
+                sess["revoked_at"] = "2026-12-10T08:10:00+00:00"
+                return 200, {"ended": True, "device_id": device["id"]}
+            if action == "revoke_device":
+                device["device_status"] = "revoked"
+                device["is_online"] = False
+                for cred in self.device_credentials.values():
+                    if cred["device_id"] == device["id"]:
+                        cred["revoked_at"] = "2026-12-10T08:10:00+00:00"
+                for gs in self.guest_sessions.values():
+                    if gs["device_id"] == device["id"]:
+                        gs["revoked_at"] = "2026-12-10T08:10:00+00:00"
+                return 200, {"disconnected": True, "revoked": True, "device_id": device["id"]}
+            return 400, {"detail": "Aksi tidak dikenal."}
+
+        if url.endswith("/functions/v1/link-device-to-account") and method == "POST":
+            if not user_id:
+                return 401, {"detail": "Unauthorized"}
+            payload = body or {}
+            guest_tok = str(payload.get("guest_session_token") or "").strip()
+            claim_tok = str(payload.get("claim_token") or "").strip()
+            target_device: dict[str, object] | None = None
+            if guest_tok:
+                auth_guest = self._authenticate_guest(guest_tok)
+                if not auth_guest:
+                    return 401, {"detail": "Sesi tamu tidak valid."}
+                target_device = auth_guest[1]
+            elif claim_tok:
+                claim_row = self.device_claim_tokens.get(self._hash_secret(claim_tok))
+                if not claim_row or claim_row["used_at"] is not None:
+                    return 401, {"detail": "Token klaim tidak valid."}
+                claim_row["used_at"] = "2026-12-10T08:12:00+00:00"
+                target_device = self.devices.get(str(claim_row["device_id"]))
+            if not target_device:
+                return 400, {"detail": "Token tamu atau klaim wajib disertakan."}
+            if target_device.get("user_id") not in {None, user_id}:
+                return 403, {"detail": "Perangkat sudah tertaut ke akun lain."}
+            target_device["user_id"] = user_id
+            target_device["claim_status"] = "account_linked"
+            migrated_diags = 0
+            for diag in self.diagnoses.values():
+                if diag["device_id"] == target_device["id"] and diag["user_id"] is None:
+                    diag["user_id"] = user_id
+                    migrated_diags += 1
+            for job in self.jobs.values():
+                if job["device_id"] == target_device["id"] and job["user_id"] is None:
+                    job["user_id"] = user_id
+            for gs in self.guest_sessions.values():
+                if gs["device_id"] == target_device["id"] and gs["revoked_at"] is None:
+                    gs["revoked_at"] = "2026-12-10T08:12:00+00:00"
+            return 200, {
+                "linked": True,
+                "device_id": target_device["id"],
+                "device_name": target_device["device_name"],
+                "migrated_diagnoses_count": migrated_diags,
+            }
+
         if url.endswith("/functions/v1/agent-heartbeat") and method == "POST":
             device = self._authenticate_device(auth_header)
             if not device:
@@ -213,9 +466,12 @@ class MockSupabaseEdgeRouter:
             device["device_status"] = "active"
             if (body or {}).get("agent_version"):
                 device["agent_version"] = str((body or {})["agent_version"])
+            if (body or {}).get("telemetry_snapshot") is not None:
+                device["latest_telemetry"] = (body or {})["telemetry_snapshot"]
             return 200, {
                 "ok": True,
                 "device_id": device["id"],
+                "claim_status": device.get("claim_status", "account_linked"),
                 "poll_interval_seconds": 2.5,
                 "heartbeat_interval_seconds": 20.0,
             }
@@ -327,6 +583,12 @@ class MockSupabaseEdgeRouter:
                 for cred in self.device_credentials.values():
                     if cred["device_id"] == target_id:
                         cred["revoked_at"] = "2026-12-10T08:15:00+00:00"
+                for gs in self.guest_sessions.values():
+                    if gs["device_id"] == target_id:
+                        gs["revoked_at"] = "2026-12-10T08:15:00+00:00"
+                for ct in self.device_claim_tokens.values():
+                    if ct["device_id"] == target_id and ct["used_at"] is None:
+                        ct["used_at"] = "2026-12-10T08:15:00+00:00"
             else:
                 target["device_status"] = "offline"
             return 200, {"disconnected": True, "revoked": should_revoke, "device_id": target_id}
@@ -629,6 +891,151 @@ class TestLocalDiagnosisAndSupabaseSync(unittest.TestCase):
         hb_after = sync_client.send_heartbeat(device_info)
         self.assertFalse(hb_after["ok"])
         self.assertTrue(hb_after["revoked"])
+
+    def test_06_zero_config_anonymous_register_claim_guest_hub_rotate_and_account_link(self) -> None:
+        edge_router = MockSupabaseEdgeRouter()
+        store = LocalDiagnosisStore(self._tmp_path / "zc_e2e.db")
+        cred_store = AgentCredentialStore(
+            storage_path=self._tmp_path / "creds_zc.json",
+            use_windows_keyring=False,
+        )
+
+        def edge_transport(
+            url: str,
+            method: str,
+            headers: dict[str, str],
+            body: dict[str, object] | None,
+            _timeout: float,
+        ) -> tuple[int, dict[str, object]]:
+            return edge_router.handle_http(url, method, headers, body)
+
+        sync_client = CloudSyncClient(
+            store=store,
+            credential_store=cred_store,
+            transport=edge_transport,
+        )
+        self.addCleanup(sync_client.close)
+
+        telemetry = _sample_high_temp_ram_telemetry()
+        device_info = extract_safe_device_info(telemetry)
+        device_uuid = str(uuid.uuid4())
+
+        # 1. Registrasi otomatis tanpa login -> device unclaimed + initial claim token
+        reg = sync_client.register_anonymous_device(
+            device_uuid=device_uuid,
+            device_info=device_info,
+            cloud_api_url="https://demo-project.supabase.co",
+            telemetry_snapshot=telemetry,
+            issue_claim_token=True,
+        )
+        self.assertTrue(reg["registered"])
+        self.assertEqual(reg["claim_status"], "unclaimed")
+        device_id = str(reg["device_id"])
+        claim_token = str(reg["claim_token"])
+        self.assertTrue(claim_token.startswith("fxt_claim_"))
+        self.assertIsNotNone(edge_router.devices[device_id]["latest_telemetry"])
+
+        # 2. Replay device_uuid yang sama dari mesin lain ditolak 409 (anti-hijack)
+        alt_store = AgentCredentialStore(storage_path=self._tmp_path / "alt.json", use_windows_keyring=False)
+        alt_client = CloudSyncClient(store=store, credential_store=alt_store, transport=edge_transport)
+        self.addCleanup(alt_client.close)
+        with self.assertRaises(DeviceConflictError):
+            alt_client.register_anonymous_device(
+                device_uuid=device_uuid,
+                device_info=device_info,
+                cloud_api_url="https://demo-project.supabase.co",
+            )
+
+        # 3. Browser anonim menukarkan claim token -> sesi tamu terisolasi; token klaim sekali pakai
+        claim_status_code, claim_body = edge_router.handle_http(
+            "https://demo-project.supabase.co/functions/v1/claim-device",
+            "POST",
+            {},
+            {"claim_token": claim_token},
+        )
+        self.assertEqual(claim_status_code, 200)
+        self.assertEqual(claim_body["mode"], "guest_claimed")
+        guest_token = str(claim_body["guest_session_token"])
+        self.assertTrue(guest_token.startswith("fxt_guest_"))
+
+        reuse_code, _ = edge_router.handle_http(
+            "https://demo-project.supabase.co/functions/v1/claim-device",
+            "POST",
+            {},
+            {"claim_token": claim_token},
+        )
+        self.assertEqual(reuse_code, 401)
+
+        # 4. Guest dapat memicu diagnosis jarak jauh, Agent mengeksekusi, guest membaca detailnya
+        start_code, start_body = edge_router.handle_http(
+            "https://demo-project.supabase.co/functions/v1/guest-device-hub",
+            "POST",
+            {"X-Guest-Session": guest_token},
+            {"action": "start_diagnosis", "category_id": "suhu_daya", "symptom_ids": ["G08"]},
+        )
+        self.assertEqual(start_code, 201)
+        job_id = str(start_body["job"]["id"])
+
+        polled = sync_client.poll_next_job()
+        self.assertEqual(polled["job"]["id"], job_id)
+        diag = run_local_diagnosis(telemetry=telemetry, user_symptom_ids=["G08"], device_id=device_id, job_id=job_id)
+        store.save_diagnosis(diag)
+        sync_res = sync_client.flush_pending(limit=5)
+        self.assertEqual(sync_res["synced"], 1)
+
+        detail_code, detail_body = edge_router.handle_http(
+            "https://demo-project.supabase.co/functions/v1/guest-device-hub",
+            "POST",
+            {"X-Guest-Session": guest_token},
+            {"action": "diagnosis_detail", "diagnosis_id": diag["diagnosis_id"]},
+        )
+        self.assertEqual(detail_code, 200)
+        self.assertEqual(detail_body["diagnosis"]["id"], diag["diagnosis_id"])
+
+        # 5. Rotasi kredensial perangkat: token v1 lama langsung tidak berlaku, token v2 aktif
+        old_creds = cred_store.load()
+        assert old_creds is not None
+        old_token = old_creds["device_token"]
+        rotated = sync_client.rotate_credential()
+        self.assertTrue(rotated["rotated"])
+        self.assertEqual(rotated["credential_version"], 2)
+
+        old_hb_code, _ = edge_router.handle_http(
+            "https://demo-project.supabase.co/functions/v1/agent-heartbeat",
+            "POST",
+            {"Authorization": f"Bearer {old_token}"},
+            {},
+        )
+        self.assertEqual(old_hb_code, 401)
+        new_hb = sync_client.send_heartbeat(device_info, telemetry_snapshot=telemetry)
+        self.assertTrue(new_hb["ok"])
+
+        # 6. Opsional: Pengguna login ke akun lalu menautkan perangkat tamu + memigrasikan riwayat
+        link_code, link_body = edge_router.handle_http(
+            "https://demo-project.supabase.co/functions/v1/link-device-to-account",
+            "POST",
+            {"Authorization": "Bearer user-a-token"},
+            {"guest_session_token": guest_token},
+        )
+        self.assertEqual(link_code, 200)
+        self.assertTrue(link_body["linked"])
+        self.assertEqual(link_body["migrated_diagnoses_count"], 1)
+        self.assertEqual(edge_router.devices[device_id]["user_id"], "user-a")
+        self.assertEqual(edge_router.diagnoses[diag["diagnosis_id"]]["user_id"], "user-a")
+
+        # Sesi tamu otomatis dicabut setelah ditautkan ke akun; akun lain tidak bisa mengakses
+        guest_after_code, _ = edge_router.handle_http(
+            "https://demo-project.supabase.co/functions/v1/guest-device-hub",
+            "POST",
+            {"X-Guest-Session": guest_token},
+            {"action": "status"},
+        )
+        self.assertEqual(guest_after_code, 401)
+
+        deny_b_code, _ = edge_router.create_diagnosis_job("user-b-token", device_id=device_id)
+        self.assertEqual(deny_b_code, 403)
+        allow_a_code, _ = edge_router.create_diagnosis_job("user-a-token", device_id=device_id)
+        self.assertEqual(allow_a_code, 201)
 
 
 if __name__ == "__main__":

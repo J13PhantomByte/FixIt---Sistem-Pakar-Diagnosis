@@ -2,13 +2,20 @@ import {useCallback, useEffect, useState} from 'react';
 import {CloudSyncSection} from '../components/CloudSyncSection';
 import {useOsDetection} from '../hooks/useOsDetection';
 import {ApiError, fetchAgentReleases, isSafeHttpsUrl} from '../services/api';
-import type {AgentReleaseInfo, CloudUser} from '../types/fixit';
+import type {AgentReleaseInfo, CloudUser, GuestSessionInfo} from '../types/fixit';
 
 interface AgentPageProps {
   onOpenTools: () => void;
   onOpenManualDiagnosis?: () => void;
   cloudUser?: CloudUser | null;
   cloudAccessToken?: string | null;
+  guestSession?: GuestSessionInfo | null;
+  claimingDevice?: boolean;
+  claimNotice?: string | null;
+  claimError?: string | null;
+  cloudRefreshNonce?: number;
+  onClearClaimFeedback?: () => void;
+  onClearGuestSession?: () => void;
   passwordRecoveryMode?: boolean;
   onClearPasswordRecovery?: () => void;
   onCloudAuthenticated?: (user: CloudUser, accessToken: string) => void;
@@ -26,6 +33,13 @@ export function AgentPage({
   onOpenManualDiagnosis,
   cloudUser = null,
   cloudAccessToken = null,
+  guestSession = null,
+  claimingDevice = false,
+  claimNotice = null,
+  claimError = null,
+  cloudRefreshNonce = 0,
+  onClearClaimFeedback,
+  onClearGuestSession,
   passwordRecoveryMode = false,
   onClearPasswordRecovery,
   onCloudAuthenticated,
@@ -63,17 +77,18 @@ export function AgentPage({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
-              FixIt Diagnostic Agent · Cloud-Connected HTTPS Worker & Forward Chaining Lokal
+              FixIt Diagnostic Agent · Zero-Config Automatic Diagnosis & Cloud Sync
             </p>
             <h1 className="mt-2 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">
               Hub Cloud & Agent Diagnostik Komputer
             </h1>
             <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[#CBD5E1]">
-              FixIt Diagnostic Agent berjalan sebagai aplikasi terminal yang terlihat pada PC
-              Windows Anda dan terhubung ke Supabase Cloud melalui koneksi outbound{' '}
-              <strong className="text-[#22D3EE]">HTTPS</strong>. Seluruh pembacaan sensor dan mesin
-              inferensi Forward Chaining tetap berjalan lokal di komputer pengguna tanpa membuka
-              port atau meminta izin jaringan lokal browser.
+              Cukup unduh dan buka{' '}
+              <code className="font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>{' '}
+              tanpa konfigurasi URL atau kode pairing. Agent otomatis mengenali komputer Anda,
+              menjalankan mesin <strong className="text-[#E2E8F0]">Forward Chaining</strong> lokal,
+              menyinkronkan hasil melalui <strong className="text-[#22D3EE]">HTTPS</strong>, dan
+              membuka halaman ini secara langsung.
             </p>
           </div>
           {onOpenManualDiagnosis ? (
@@ -88,11 +103,18 @@ export function AgentPage({
         </div>
       </div>
 
-      {/* Primary Cloud Dashboard, Pairing & Remote Diagnosis Job Execution */}
+      {/* Primary Cloud Dashboard (Guest Mode or Authenticated Account Mode) */}
       {onCloudAuthenticated && onCloudLoggedOut ? (
         <CloudSyncSection
           cloudUser={cloudUser}
           cloudAccessToken={cloudAccessToken}
+          guestSession={guestSession}
+          claimingDevice={claimingDevice}
+          claimNotice={claimNotice}
+          claimError={claimError}
+          cloudRefreshNonce={cloudRefreshNonce}
+          onClearClaimFeedback={onClearClaimFeedback}
+          onClearGuestSession={onClearGuestSession}
           passwordRecoveryMode={passwordRecoveryMode}
           onClearPasswordRecovery={onClearPasswordRecovery}
           onAuthenticated={onCloudAuthenticated}
@@ -153,7 +175,7 @@ export function AgentPage({
                     Windows 10 & Windows 11 (64-bit)
                   </h3>
                   <span className="font-mono-tabular text-xs text-[#14B8A6]">
-                    Target Utama · Tanpa perlu instal Python
+                    Zero-Config · Tanpa perlu instal Python
                   </span>
                 </div>
 
@@ -235,7 +257,7 @@ export function AgentPage({
               </div>
             </div>
 
-            {/* Step-by-step installation & running guide */}
+            {/* Step-by-step zero-config guide */}
             <div className="grid gap-4 border-t border-[#263859] pt-5 md:grid-cols-2">
               <div>
                 <h3 className="text-sm font-bold text-[#F8FAFC]">
@@ -250,34 +272,34 @@ export function AgentPage({
                     <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code>.
                   </li>
                   <li>
-                    • Jendela terminal tetap terlihat dan menampilkan log aktivitas (heartbeat, job
-                    claimed, sensor scan, Forward Chaining, dan sync cloud) secara transparan.
+                    • Jendela terminal tetap terlihat dan menampilkan log aktivitas (pemindaian
+                    hardware, Forward Chaining lokal, dan sinkronisasi cloud) secara transparan.
                   </li>
                   <li>
                     • Berjalan baca-saja tanpa membuka port lokal, tanpa server HTTP lokal, dan
-                    tanpa mengubah konfigurasi OS.
+                    tanpa memerlukan izin jaringan lokal browser.
                   </li>
                 </ul>
               </div>
               <div>
                 <h3 className="text-sm font-bold text-[#F8FAFC]">
-                  Langkah Menghubungkan & Mendiagnosis
+                  3 Langkah Diagnosis Otomatis (Zero-Config)
                 </h3>
                 <ol className="mt-2 space-y-1.5 text-xs leading-relaxed text-[#CBD5E1]">
                   <li>
-                    1. Masuk akun di atas, lalu klik <strong>Buat Kode Pairing Cloud</strong>.
+                    1. Unduh dan klik dua kali{' '}
+                    <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code>. Tidak
+                    perlu masuk akun, URL, atau kode pairing.
                   </li>
                   <li>
-                    2. Buka <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code> di
-                    Windows, lalu masukkan Cloud URL dan kode pairing pada prompt terminal (atau
-                    jalankan perintah CLI <code className="font-mono-tabular">--pair-cloud</code>).
+                    2. Agent otomatis memindai CPU, RAM, disk, baterai, jaringan, dan suhu,
+                    menjalankan Forward Chaining, lalu membuka halaman dashboard ini dengan sesi
+                    perangkat terisolasi.
                   </li>
                   <li>
-                    3. Biarkan terminal Agent berjalan untuk status <strong>Online</strong>. Klik{' '}
-                    <strong>Minta Diagnosis Agent</strong> dari website — hasil muncul otomatis via
-                    Supabase Realtime. Tekan <code className="font-mono-tabular">Ctrl+C</code> di
-                    terminal kapan saja untuk menandai perangkat <strong>Offline</strong> dengan
-                    aman.
+                    3. Biarkan terminal Agent berjalan agar Anda dapat memicu pemindaian ulang kapan
+                    saja. Masuk atau daftar akun bersifat opsional bila Anda ingin menyimpan riwayat
+                    lintas perangkat.
                   </li>
                 </ol>
               </div>

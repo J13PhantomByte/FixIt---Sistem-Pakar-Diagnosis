@@ -1,6 +1,10 @@
 import {buildCorsHeaders, handlePreflight, jsonError, jsonResponse} from '../_shared/cors.ts';
 import {checkRateLimit} from '../_shared/rateLimit.ts';
-import {getServiceClient, verifyDeviceCredential} from '../_shared/supabase.ts';
+import {
+  getServiceClient,
+  notifyGuestDeviceSessions,
+  verifyDeviceCredential,
+} from '../_shared/supabase.ts';
 
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handlePreflight(req);
@@ -55,6 +59,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const claimedList = Array.isArray(claimedJobs) ? claimedJobs : [];
   const job = claimedList.length > 0 ? claimedList[0] : null;
+  if (job) {
+    await notifyGuestDeviceSessions(serviceClient, device.id, 'job_claimed');
+  }
 
   return jsonResponse(
     {

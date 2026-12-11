@@ -1,6 +1,10 @@
 import {buildCorsHeaders, handlePreflight, jsonError, jsonResponse} from '../_shared/cors.ts';
 import {checkRateLimit} from '../_shared/rateLimit.ts';
-import {getServiceClient, verifyDeviceCredential} from '../_shared/supabase.ts';
+import {
+  getServiceClient,
+  notifyGuestDeviceSessions,
+  verifyDeviceCredential,
+} from '../_shared/supabase.ts';
 import {cleanText, isValidUuid, readJsonBody} from '../_shared/validation.ts';
 
 Deno.serve(async (req: Request): Promise<Response> => {
@@ -108,6 +112,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     .from('devices')
     .update({is_online: true, device_status: 'active', last_seen_at: nowIso})
     .eq('id', device.id);
+
+  await notifyGuestDeviceSessions(serviceClient, device.id, 'job_updated');
 
   return jsonResponse({ok: true, job: updatedRows}, 200, corsHeaders);
 });

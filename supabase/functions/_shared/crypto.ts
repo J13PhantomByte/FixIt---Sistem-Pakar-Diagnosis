@@ -10,15 +10,31 @@ export function generatePairingCode(length = 8): string {
   return code;
 }
 
-export function generateDeviceToken(): string {
-  const randomBytes = new Uint8Array(32);
+export function generatePrefixedToken(prefix: string, byteLength = 32): string {
+  const randomBytes = new Uint8Array(byteLength);
   crypto.getRandomValues(randomBytes);
   let binary = '';
   for (const byte of randomBytes) {
     binary += String.fromCharCode(byte);
   }
   const base64Url = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  return `fxt_dev_${base64Url}`;
+  return `${prefix}${base64Url}`;
+}
+
+export function generateDeviceToken(): string {
+  return generatePrefixedToken('fxt_dev_', 32);
+}
+
+export function generateClaimToken(): string {
+  return generatePrefixedToken('fxt_claim_', 32);
+}
+
+export function generateGuestSessionToken(): string {
+  return generatePrefixedToken('fxt_guest_', 32);
+}
+
+export function generateRealtimeTopic(): string {
+  return generatePrefixedToken('fixit_rt_', 24);
 }
 
 export async function sha256Hex(rawValue: string, usePepper = false): Promise<string> {

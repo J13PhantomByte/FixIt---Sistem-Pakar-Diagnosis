@@ -58,6 +58,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
         .eq('device_id', device.id)
         .in('status', ['pending', 'claimed']);
 
+      await serviceClient
+        .from('guest_device_sessions')
+        .update({revoked_at: nowIso})
+        .eq('device_id', device.id)
+        .is('revoked_at', null);
+
+      await serviceClient
+        .from('device_claim_tokens')
+        .update({used_at: nowIso})
+        .eq('device_id', device.id)
+        .is('used_at', null);
+
       return jsonResponse(
         {disconnected: true, revoked: true, is_online: false, device_id: device.id},
         200,
@@ -128,6 +140,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
     .update({status: 'cancelled', completed_at: nowIso, updated_at: nowIso})
     .eq('device_id', deviceId)
     .in('status', ['pending', 'claimed']);
+
+  await serviceClient
+    .from('guest_device_sessions')
+    .update({revoked_at: nowIso})
+    .eq('device_id', deviceId)
+    .is('revoked_at', null);
+
+  await serviceClient
+    .from('device_claim_tokens')
+    .update({used_at: nowIso})
+    .eq('device_id', deviceId)
+    .is('used_at', null);
 
   return jsonResponse(
     {disconnected: true, revoked: true, is_online: false, device_id: deviceId},

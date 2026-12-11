@@ -1,7 +1,11 @@
 import {buildCorsHeaders, handlePreflight, jsonError, jsonResponse} from '../_shared/cors.ts';
 import {checkRateLimit} from '../_shared/rateLimit.ts';
-import {getServiceClient, verifyDeviceCredential} from '../_shared/supabase.ts';
-import {cleanText, readJsonBody} from '../_shared/validation.ts';
+import {
+  getServiceClient,
+  notifyGuestDeviceSessions,
+  verifyDeviceCredential,
+} from '../_shared/supabase.ts';
+import {cleanText, readJsonBody, sanitizeTelemetrySnapshot} from '../_shared/validation.ts';
 
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handlePreflight(req);
@@ -51,6 +55,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const osVersion = cleanText(body.os_version, 80, '');
   if (osVersion) updateFields.os_version = osVersion;
 
+  const telemetrySnapshot = sanitizeTelemetrySnapshot(body.telemetry_snapshot);
+  if (telemetrySnapshot) {
+    updateFields.latest_telemetry = telemetrySnapshot;
+    updateFields.latest_telemetry_at = nowIso;
+  }
+
   const {error: updateErr} = await serviceClient
     .from('devices')
     .update(updateFields)
@@ -60,6 +70,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonError(500, 'Gagal memperbarui status heartbeat perangkat.', corsHeaders);
   }
 
+  await serviceClient
+    .from('device_credentials')
+    .update({last_used_at: nowIso})
+    .eq('id', device.credential_id);
+
   // Opportunistically expire timed-out pending jobs & mark unresponsive other devices offline
   try {
     await serviceClient.rpc('expire_stale_jobs_and_devices');
@@ -67,10 +82,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
     // Non-fatal
   }
 
+  await notifyGuestDeviceSessions(serviceClient, device.id, 'device_updated');
+
   return jsonResponse(
     {
       ok: true,
       device_id: device.id,
+      claim_status: device.claim_status,
       is_online: true,
       server_time: nowIso,
       poll_interval_seconds: 2.5,

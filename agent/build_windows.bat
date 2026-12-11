@@ -18,7 +18,10 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo [4/4] Membangun FixIt-Diagnostic-Agent.exe menggunakan PyInstaller...
+echo [4/4] Menyiapkan konfigurasi publik & membangun FixIt-Diagnostic-Agent.exe...
+if not "%FIXIT_SUPABASE_URL%"=="" (
+  python -c "import json, os; json.dump({'supabase_url': os.getenv('FIXIT_SUPABASE_URL',''), 'supabase_publishable_key': os.getenv('FIXIT_SUPABASE_PUBLISHABLE_KEY',''), 'web_dashboard_url': os.getenv('FIXIT_WEB_URL','https://fixit-ten-orcin.vercel.app')}, open('agent/build_config.json','w',encoding='utf-8'), indent=2)"
+)
 pyinstaller --clean --noconfirm agent\build_windows.spec --distpath agent\dist --workpath agent\build
 if errorlevel 1 (
   echo Build PyInstaller gagal!

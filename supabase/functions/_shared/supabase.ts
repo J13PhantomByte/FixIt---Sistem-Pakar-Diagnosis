@@ -9,7 +9,8 @@ export interface AuthenticatedUser {
 
 export interface AuthenticatedDevice {
   id: string;
-  user_id: string;
+  user_id: string | null;
+  device_uuid: string | null;
   device_name: string;
   operating_system: string;
   os_family: string;
@@ -19,10 +20,43 @@ export interface AuthenticatedDevice {
   processor_name: string | null;
   agent_version: string;
   device_status: string;
+  claim_status: string;
   is_online: boolean;
   last_seen_at: string;
   last_sync_at: string | null;
   credential_id: string;
+  credential_version: number;
+}
+
+export interface AuthenticatedGuestSession {
+  session_id: string;
+  device_id: string;
+  realtime_topic: string;
+  expires_at: string;
+  device: {
+    id: string;
+    user_id: string | null;
+    device_name: string;
+    operating_system: string;
+    os_family: string;
+    os_version: string;
+    architecture: string;
+    hostname: string;
+    processor_name: string | null;
+    agent_version: string;
+    device_status: string;
+    claim_status: string;
+    is_online: boolean;
+    heartbeat_timeout_seconds: number;
+    paired_at: string;
+    claimed_at: string | null;
+    last_seen_at: string;
+    last_sync_at: string | null;
+    latest_telemetry: Record<string, unknown> | null;
+    latest_telemetry_at: string | null;
+    revoked_at: string | null;
+    created_at: string;
+  };
 }
 
 export function getServiceClient(): SupabaseClient {
@@ -46,12 +80,24 @@ export function extractBearerToken(req: Request): string | null {
   return token.length > 0 ? token : null;
 }
 
+export function extractGuestSessionToken(req: Request): string | null {
+  const guestHeader = (req.headers.get('x-guest-session') ?? '').trim();
+  if (guestHeader.startsWith('fxt_guest_')) {
+    return guestHeader;
+  }
+  const bearer = extractBearerToken(req);
+  if (bearer && bearer.startsWith('fxt_guest_')) {
+    return bearer;
+  }
+  return null;
+}
+
 export async function verifyUserJwt(
   req: Request,
   serviceClient: SupabaseClient,
 ): Promise<AuthenticatedUser | null> {
   const token = extractBearerToken(req);
-  if (!token || token.startsWith('fxt_dev_')) {
+  if (!token || token.startsWith('fxt_dev_') || token.startsWith('fxt_guest_')) {
     return null;
   }
 
@@ -85,7 +131,7 @@ export async function verifyDeviceCredential(
   const tokenHash = await sha256Hex(token, true);
   const {data: cred, error: credErr} = await serviceClient
     .from('device_credentials')
-    .select('id, device_id, expires_at, revoked_at')
+    .select('id, device_id, credential_version, expires_at, revoked_at')
     .eq('credential_hash', tokenHash)
     .is('revoked_at', null)
     .maybeSingle();
@@ -101,7 +147,7 @@ export async function verifyDeviceCredential(
   const {data: device, error: devErr} = await serviceClient
     .from('devices')
     .select(
-      'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, is_online, last_seen_at, last_sync_at, revoked_at',
+      'id, user_id, device_uuid, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, claim_status, is_online, last_seen_at, last_sync_at, revoked_at',
     )
     .eq('id', cred.device_id)
     .is('revoked_at', null)
@@ -113,9 +159,88 @@ export async function verifyDeviceCredential(
   }
 
   return {
-    ...(device as Omit<AuthenticatedDevice, 'credential_id'>),
+    ...(device as Omit<AuthenticatedDevice, 'credential_id' | 'credential_version'>),
     credential_id: cred.id,
+    credential_version: Number(cred.credential_version ?? 1),
   };
+}
+
+export async function verifyGuestSession(
+  req: Request,
+  serviceClient: SupabaseClient,
+  tokenOverride?: string | null,
+): Promise<AuthenticatedGuestSession | null> {
+  const token = (tokenOverride ?? extractGuestSessionToken(req) ?? '').trim();
+  if (!token || !token.startsWith('fxt_guest_')) {
+    return null;
+  }
+
+  const tokenHash = await sha256Hex(token, true);
+  const {data: session, error: sessErr} = await serviceClient
+    .from('guest_device_sessions')
+    .select('id, device_id, realtime_topic, expires_at, revoked_at')
+    .eq('session_token_hash', tokenHash)
+    .is('revoked_at', null)
+    .maybeSingle();
+
+  if (sessErr || !session) {
+    return null;
+  }
+
+  if (new Date(session.expires_at).getTime() <= Date.now()) {
+    return null;
+  }
+
+  const {data: device, error: devErr} = await serviceClient
+    .from('devices')
+    .select(
+      'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, claim_status, is_online, heartbeat_timeout_seconds, paired_at, claimed_at, last_seen_at, last_sync_at, latest_telemetry, latest_telemetry_at, revoked_at, created_at',
+    )
+    .eq('id', session.device_id)
+    .is('revoked_at', null)
+    .neq('device_status', 'revoked')
+    .is('user_id', null)
+    .maybeSingle();
+
+  if (devErr || !device) {
+    return null;
+  }
+
+  return {
+    session_id: session.id,
+    device_id: session.device_id,
+    realtime_topic: session.realtime_topic,
+    expires_at: session.expires_at,
+    device: device as AuthenticatedGuestSession['device'],
+  };
+}
+
+export async function notifyGuestDeviceSessions(
+  serviceClient: SupabaseClient,
+  deviceId: string,
+  eventName = 'device_updated',
+): Promise<void> {
+  try {
+    const nowIso = new Date().toISOString();
+    const {data: sessions} = await serviceClient
+      .from('guest_device_sessions')
+      .select('realtime_topic')
+      .eq('device_id', deviceId)
+      .is('revoked_at', null)
+      .gt('expires_at', nowIso)
+      .limit(5);
+
+    if (!sessions || sessions.length === 0) return;
+    await Promise.all(
+      sessions.map(async (s) => {
+        if (!s.realtime_topic) return;
+        const ch = serviceClient.channel(s.realtime_topic);
+        await ch.httpSend(eventName, {device_id: deviceId, ts: nowIso});
+      }),
+    );
+  } catch {
+    // Non-fatal realtime broadcast nudge
+  }
 }
 
 export const verifyDeviceToken = verifyDeviceCredential;

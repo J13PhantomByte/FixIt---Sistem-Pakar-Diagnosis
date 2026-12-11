@@ -47,3 +47,40 @@ export async function readJsonBody(
     return {ok: false, status: 400, detail: 'Format JSON tidak valid.'};
   }
 }
+
+const TELEMETRY_KEYS = [
+  'collected_at',
+  'agent_version',
+  'cpu',
+  'ram',
+  'storage',
+  'gpu',
+  'battery',
+  'network',
+  'system',
+] as const;
+
+export function sanitizeTelemetrySnapshot(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const source = raw as Record<string, unknown>;
+  const cleaned: Record<string, unknown> = {};
+  for (const key of TELEMETRY_KEYS) {
+    if (source[key] !== undefined) {
+      cleaned[key] = source[key];
+    }
+  }
+  if (!cleaned.cpu && !cleaned.ram && !cleaned.storage && !cleaned.system) {
+    return null;
+  }
+  try {
+    const serialized = JSON.stringify(cleaned);
+    if (serialized.length > 32 * 1024) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return cleaned;
+}

@@ -34,3 +34,22 @@ verify_jwt = false
 
 [functions.agent-releases]
 verify_jwt = false
+
+[functions.agent-register-anonymous-device]
+verify_jwt = false
+
+[functions.agent-rotate-credential]
+verify_jwt = false
+
+[functions.agent-create-claim-token]
+verify_jwt = false
+
+[functions.claim-device]
+verify_jwt = false
+
+[functions.guest-device-hub]
+verify_jwt = false
+
+[functions.link-device-to-account]
+verify_jwt = false
+

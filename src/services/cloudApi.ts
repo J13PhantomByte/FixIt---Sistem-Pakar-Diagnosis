@@ -1,6 +1,7 @@
 import type {SupabaseClient} from '@supabase/supabase-js';
 import {getEdgeFunctionsBaseUrl, getSupabaseClient, getSupabaseConfig} from '../lib/supabase';
 import type {
+  ClaimDeviceResponse,
   CloudAuthResponse,
   CloudDevice,
   CloudDiagnosisDetail,
@@ -11,7 +12,9 @@ import type {
   DiagnosisJob,
   DiagnosisResponse,
   EvidenceItem,
+  GuestHubStatusResponse,
   HardwareSnapshot,
+  LinkDeviceResponse,
   MatchedRule,
   SymptomRef,
 } from '../types/fixit';
@@ -109,6 +112,73 @@ async function callEdgeFunction<T>(
   return data as T;
 }
 
+async function callPublicOrGuestEdgeFunction<T>(
+  functionName: string,
+  options: {
+    method?: 'GET' | 'POST';
+    bearerToken?: string | null;
+    guestSessionToken?: string | null;
+    body?: unknown;
+  } = {},
+): Promise<T> {
+  const cfg = getSupabaseConfig();
+  const baseUrl = getEdgeFunctionsBaseUrl(cfg.url);
+  if (!baseUrl || !cfg.publishableKey) {
+    throw new ApiError(
+      'Endpoint Supabase Edge Functions belum dikonfigurasi pada environment frontend.',
+      503,
+    );
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    apikey: cfg.publishableKey,
+  };
+  if (options.bearerToken?.trim()) {
+    headers.Authorization = `Bearer ${options.bearerToken.trim()}`;
+  } else {
+    // Edge gateway requires Authorization header; use publishable key when unauthenticated
+    headers.Authorization = `Bearer ${cfg.publishableKey}`;
+  }
+  if (options.guestSessionToken?.trim()) {
+    headers['X-Guest-Session'] = options.guestSessionToken.trim();
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/${functionName}`, {
+      method: options.method ?? 'POST',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    throw new ApiError(
+      'Tidak dapat menghubungi Supabase Edge Functions. Periksa koneksi internet Anda.',
+      0,
+    );
+  }
+
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const detail =
+      data &&
+      typeof data === 'object' &&
+      'detail' in data &&
+      typeof (data as {detail: unknown}).detail === 'string'
+        ? (data as {detail: string}).detail
+        : `Permintaan Edge Function gagal dengan kode HTTP ${response.status}.`;
+    throw new ApiError(detail, response.status);
+  }
+
+  return data as T;
+}
+
 export function isDeviceOnline(
   device: Pick<CloudDevice, 'status' | 'is_online' | 'last_seen_at' | 'heartbeat_timeout_seconds'>,
   nowMs: number = Date.now(),
@@ -171,6 +241,119 @@ export async function fetchCurrentCloudUser(): Promise<CloudUser> {
     throw new ApiError('Belum masuk ke akun Supabase.', 401);
   }
   return active.user;
+}
+
+export function claimDeviceToken(
+  claimToken: string,
+  accessToken?: string | null,
+): Promise<ClaimDeviceResponse> {
+  return callPublicOrGuestEdgeFunction<ClaimDeviceResponse>('claim-device', {
+    method: 'POST',
+    bearerToken: accessToken,
+    body: {claim_token: claimToken.trim()},
+  });
+}
+
+export function fetchGuestDashboardStatus(
+  guestSessionToken: string,
+): Promise<GuestHubStatusResponse> {
+  return callPublicOrGuestEdgeFunction<GuestHubStatusResponse>('guest-device-hub', {
+    method: 'POST',
+    guestSessionToken,
+    body: {action: 'status'},
+  });
+}
+
+export async function fetchGuestDiagnosisDetail(
+  guestSessionToken: string,
+  diagnosisId: string,
+): Promise<CloudDiagnosisDetail> {
+  const res = await callPublicOrGuestEdgeFunction<{diagnosis: CloudDiagnosisDetail}>(
+    'guest-device-hub',
+    {
+      method: 'POST',
+      guestSessionToken,
+      body: {action: 'diagnosis_detail', diagnosis_id: diagnosisId},
+    },
+  );
+  return res.diagnosis;
+}
+
+export async function startGuestDiagnosisJob(
+  guestSessionToken: string,
+  params: {categoryId?: string | null; symptomIds?: string[]} = {},
+): Promise<DiagnosisJob> {
+  const cleanSymptoms = Array.from(
+    new Set(
+      (params.symptomIds ?? [])
+        .map((id) => id.trim().toUpperCase())
+        .filter((id) => /^[GT]\d{2}$/.test(id)),
+    ),
+  ).slice(0, 15);
+  const res = await callPublicOrGuestEdgeFunction<{job: DiagnosisJob}>('guest-device-hub', {
+    method: 'POST',
+    guestSessionToken,
+    body: {
+      action: 'start_diagnosis',
+      category_id: params.categoryId?.trim() || null,
+      symptom_ids: cleanSymptoms,
+    },
+  });
+  return res.job;
+}
+
+export function cancelGuestDiagnosisJob(
+  guestSessionToken: string,
+  jobId: string,
+): Promise<{cancelled: boolean; job: Pick<DiagnosisJob, 'id' | 'status' | 'completed_at'>}> {
+  return callPublicOrGuestEdgeFunction<{
+    cancelled: boolean;
+    job: Pick<DiagnosisJob, 'id' | 'status' | 'completed_at'>;
+  }>('guest-device-hub', {
+    method: 'POST',
+    guestSessionToken,
+    body: {action: 'cancel_job', job_id: jobId},
+  });
+}
+
+export function disconnectGuestSession(
+  guestSessionToken: string,
+): Promise<{ended: boolean; device_id: string}> {
+  return callPublicOrGuestEdgeFunction<{ended: boolean; device_id: string}>('guest-device-hub', {
+    method: 'POST',
+    guestSessionToken,
+    body: {action: 'end_guest_session'},
+  });
+}
+
+export function revokeGuestDevice(
+  guestSessionToken: string,
+): Promise<{disconnected: boolean; revoked: boolean; device_id: string}> {
+  return callPublicOrGuestEdgeFunction<{
+    disconnected: boolean;
+    revoked: boolean;
+    device_id: string;
+  }>('guest-device-hub', {
+    method: 'POST',
+    guestSessionToken,
+    body: {action: 'revoke_device'},
+  });
+}
+
+export function linkGuestDeviceToAccount(
+  accessToken: string,
+  params: {guestSessionToken?: string | null; claimToken?: string | null},
+  clientOverride?: SupabaseClient | null,
+): Promise<LinkDeviceResponse> {
+  return callEdgeFunction<LinkDeviceResponse>('link-device-to-account', {
+    method: 'POST',
+    token: accessToken,
+    body: {
+      guest_session_token: params.guestSessionToken?.trim() || null,
+      claim_token: params.claimToken?.trim() || null,
+    },
+    client: clientOverride,
+  });
 }
 
 export function createCloudPairingCode(
@@ -296,7 +479,7 @@ export async function fetchCloudDiagnosisJobs(
 
 interface RawDeviceRow {
   id: string;
-  user_id: string;
+  user_id: string | null;
   device_name: string;
   operating_system: string;
   os_family: string;
@@ -306,11 +489,15 @@ interface RawDeviceRow {
   processor_name?: string | null;
   agent_version: string;
   device_status: string;
+  claim_status?: string | null;
   is_online?: boolean;
   heartbeat_timeout_seconds?: number;
   paired_at?: string;
+  claimed_at?: string | null;
   last_seen_at: string;
   last_sync_at: string | null;
+  latest_telemetry?: HardwareSnapshot | null;
+  latest_telemetry_at?: string | null;
   revoked_at: string | null;
   created_at: string;
 }
@@ -320,7 +507,7 @@ function mapDeviceRow(row: RawDeviceRow, diagCountMap?: Map<string, number>): Cl
   const timeoutSec = Number(row.heartbeat_timeout_seconds ?? 60) || 60;
   const mapped: CloudDevice = {
     id: row.id,
-    user_id: row.user_id,
+    user_id: row.user_id ?? '',
     device_name: row.device_name,
     os_family: row.os_family,
     os_name: row.operating_system,
@@ -330,12 +517,16 @@ function mapDeviceRow(row: RawDeviceRow, diagCountMap?: Map<string, number>): Cl
     processor_name: row.processor_name ?? null,
     agent_version: row.agent_version,
     status: row.device_status,
+    claim_status: row.claim_status ?? 'account_linked',
     is_online: isOnlineFlag,
     effective_online: false,
     heartbeat_timeout_seconds: timeoutSec,
     paired_at: row.paired_at ?? row.created_at,
+    claimed_at: row.claimed_at ?? null,
     last_seen_at: row.last_seen_at,
     last_sync_at: row.last_sync_at,
+    latest_telemetry: row.latest_telemetry ?? null,
+    latest_telemetry_at: row.latest_telemetry_at ?? null,
     revoked_at: row.revoked_at,
     diagnoses_count: diagCountMap?.get(row.id) ?? 0,
   };
@@ -352,7 +543,7 @@ export async function fetchCloudDevices(
     client
       .from('devices')
       .select(
-        'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, is_online, heartbeat_timeout_seconds, paired_at, last_seen_at, last_sync_at, revoked_at, created_at',
+        'id, user_id, device_name, operating_system, os_family, os_version, architecture, hostname, processor_name, agent_version, device_status, claim_status, is_online, heartbeat_timeout_seconds, paired_at, claimed_at, last_seen_at, last_sync_at, latest_telemetry, latest_telemetry_at, revoked_at, created_at',
       )
       .order('created_at', {ascending: false}),
     client.from('diagnoses').select('device_id').not('device_id', 'is', null),

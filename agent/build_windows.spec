@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec untuk membangun FixIt-Diagnostic-Agent.exe di Windows (Visible Terminal)."""
 
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
 hidden_imports = (
@@ -16,11 +17,16 @@ hidden_imports = (
     + collect_submodules("backend.app.engine")
 )
 
+bundled_datas = []
+_build_cfg = Path("build_config.json")
+if _build_cfg.is_file():
+    bundled_datas.append((str(_build_cfg), "agent"))
+
 a = Analysis(
     ["main.py"],
     pathex=[".."],
     binaries=[],
-    datas=[],
+    datas=bundled_datas,
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},

@@ -13,12 +13,13 @@ from pathlib import Path
 
 from agent.collectors.base import classify_threshold
 from agent.collectors.collector import HardwareCollector
-from agent.credentials import AgentCredentialStore
+from agent.credentials import AgentCredentialStore, load_or_create_device_uuid
 from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis
 from agent.local_store import LocalDiagnosisStore
 from agent.main import execute_claimed_job, main as agent_main, run_worker_loop
 from agent.sync_client import (
     CloudSyncClient,
+    DeviceConflictError,
     compute_poll_backoff,
     normalize_edge_functions_base_url,
     redact_secrets,
@@ -372,6 +373,242 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 self.assertGreaterEqual(store.get_sync_summary()["unsynced_total"], 1)
             finally:
                 fail_client.close()
+
+    def test_09_zero_config_startup_auto_registers_runs_diagnosis_and_opens_claim_url(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        redacted = redact_secrets(
+            "claim=fxt_claim_abc123 guest=fxt_guest_xyz789 dev=fxt_dev_tok000 Bearer jwt.tok.1"
+        )
+        self.assertNotIn("fxt_claim_abc123", redacted)
+        self.assertNotIn("fxt_guest_xyz789", redacted)
+        self.assertNotIn("fxt_dev_tok000", redacted)
+        self.assertNotIn("jwt.tok.1", redacted)
+
+        agent_logger = logging.getLogger("fixit.agent")
+        prev_handlers = list(agent_logger.handlers)
+        prev_level = agent_logger.level
+        prev_propagate = agent_logger.propagate
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                uuid_1 = load_or_create_device_uuid(tmp_path / "device_identity.json")
+                uuid_2 = load_or_create_device_uuid(tmp_path / "device_identity.json")
+                self.assertEqual(uuid_1, uuid_2)
+
+                old_env = {
+                    k: os.environ.get(k)
+                    for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "FIXIT_WEB_URL", "FIXIT_SUPABASE_URL")
+                }
+                os.environ["HOME"] = tmp_dir
+                os.environ["USERPROFILE"] = tmp_dir
+                os.environ["LOCALAPPDATA"] = tmp_dir
+                os.environ["FIXIT_WEB_URL"] = "https://fixit-ten-orcin.vercel.app"
+                os.environ.pop("FIXIT_SUPABASE_URL", None)
+
+                opened_urls: list[str] = []
+                reg_calls: list[dict] = []
+
+                def fake_register(
+                    _self: CloudSyncClient,
+                    device_uuid: str,
+                    device_info: dict,
+                    cloud_api_url: str | None = None,
+                    device_name: str | None = None,
+                    telemetry_snapshot: dict | None = None,
+                    issue_claim_token: bool = True,
+                ) -> dict:
+                    reg_calls.append(
+                        {
+                            "device_uuid": device_uuid,
+                            "cloud_api_url": cloud_api_url,
+                            "telemetry_snapshot": telemetry_snapshot,
+                            "issue_claim_token": issue_claim_token,
+                        }
+                    )
+                    _self.credential_store.save(
+                        {
+                            "device_id": "dev-zc-1",
+                            "device_uuid": device_uuid,
+                            "device_token": "fxt_dev_zero_config_secret_123",
+                            "credential_version": 1,
+                            "cloud_api_url": "https://demo.supabase.co/functions/v1",
+                            "device_name": device_name or device_info.get("hostname") or "FixIt PC",
+                            "claim_status": "unclaimed",
+                        }
+                    )
+                    return {
+                        "registered": True,
+                        "device_id": "dev-zc-1",
+                        "device_uuid": device_uuid,
+                        "device_name": "FixIt PC",
+                        "claim_status": "unclaimed",
+                        "claim_token": "fxt_claim_secret_browser_token_456",
+                        "credential_backend": "restricted_local_file",
+                    }
+
+                def fake_worker_loop(**kwargs: object) -> int:
+                    self.assertIsNotNone(kwargs.get("initial_telemetry"))
+                    self.assertIsNone(kwargs.get("pending_cloud_url"))
+                    return 0
+
+                try:
+                    with (
+                        patch.object(CloudSyncClient, "register_anonymous_device", fake_register),
+                        patch.object(
+                            CloudSyncClient,
+                            "flush_pending",
+                            return_value={"attempted": 1, "synced": 1, "failed": 0},
+                        ),
+                        patch("agent.main.webbrowser.open", side_effect=lambda u, new=2: opened_urls.append(u) or True),
+                        patch("agent.main.run_worker_loop", side_effect=fake_worker_loop),
+                    ):
+                        code = agent_main(["--cloud-url", "https://demo.supabase.co"])
+                        self.assertEqual(code, 0)
+
+                    self.assertEqual(len(reg_calls), 1)
+                    self.assertTrue(reg_calls[0]["issue_claim_token"])
+                    self.assertIsNotNone(reg_calls[0]["telemetry_snapshot"])
+                    self.assertEqual(
+                        opened_urls,
+                        ["https://fixit-ten-orcin.vercel.app/#agent?claim=fxt_claim_secret_browser_token_456"],
+                    )
+
+                    log_file = (
+                        Path(tmp_dir) / "FixItDiagnosticAgent" / "agent.log"
+                        if os.name == "nt"
+                        else Path(tmp_dir) / ".fixit-agent" / "agent.log"
+                    )
+                    self.assertTrue(log_file.exists())
+                    log_text = log_file.read_text(encoding="utf-8")
+                    self.assertNotIn("fxt_claim_secret_browser_token_456", log_text)
+                    self.assertNotIn("fxt_dev_zero_config_secret_123", log_text)
+                finally:
+                    for key, val in old_env.items():
+                        if val is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = val
+        finally:
+            for handler in list(agent_logger.handlers):
+                handler.close()
+                agent_logger.removeHandler(handler)
+            for handler in prev_handlers:
+                agent_logger.addHandler(handler)
+            agent_logger.setLevel(prev_level)
+            agent_logger.propagate = prev_propagate
+
+    def test_10_offline_zero_config_startup_queues_diagnosis_and_flushes_on_reconnect(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = LocalDiagnosisStore(tmp_path / "offline_zc.db")
+            creds = AgentCredentialStore(storage_path=tmp_path / "creds.json", use_windows_keyring=False)
+            initial_snap = self._sample_telemetry()
+            initial_diag = run_local_diagnosis(initial_snap, consent_granted=True)
+            store.save_diagnosis(initial_diag)
+
+            attempts = {"reg": 0}
+            events: list[tuple[str, dict]] = []
+
+            def retry_transport(
+                url: str,
+                method: str,
+                _headers: dict[str, str],
+                body: dict | None,
+                _timeout: float,
+            ) -> tuple[int, dict]:
+                endpoint = url.rsplit("/", 1)[-1]
+                events.append((f"{method}:{endpoint}", body or {}))
+                if endpoint == "agent-register-anonymous-device":
+                    attempts["reg"] += 1
+                    if attempts["reg"] == 1:
+                        raise ConnectionError("Offline saat startup")
+                    return 201, {
+                        "device_id": "dev-retry-1",
+                        "device_token": "fxt_dev_retry_token_1",
+                        "credential_version": 1,
+                        "claim_status": "unclaimed",
+                        "device_name": "Retry PC",
+                    }
+                if endpoint == "agent-heartbeat":
+                    return 200, {"ok": True, "claim_status": "unclaimed"}
+                if endpoint == "agent-submit-result":
+                    return 201, {"synced": True, "synced_at": "2026-12-10T10:00:00+00:00"}
+                if endpoint == "agent-poll-jobs":
+                    return 200, {"job": None, "poll_interval_seconds": 2.0}
+                if endpoint == "agent-disconnect":
+                    return 200, {"disconnected": True, "revoked": False}
+                return 404, {"detail": "Unknown"}
+
+            collector = HardwareCollector(min_interval_seconds=0.1)
+            device_info = extract_safe_device_info(initial_snap)
+            client = CloudSyncClient(store=store, credential_store=creds, transport=retry_transport)
+            logger = logging.getLogger("test.agent.offline_zc")
+
+            try:
+                with patch("agent.main.compute_poll_backoff", return_value=0.01):
+                    code = run_worker_loop(
+                        collector=collector,
+                        local_store=store,
+                        sync_client=client,
+                        device_info=device_info,
+                        poll_interval_seconds=2.0,
+                        heartbeat_interval_seconds=20.0,
+                        stop_event=threading.Event(),
+                        logger=logger,
+                        max_iterations=3,
+                        initial_telemetry=initial_snap,
+                        no_browser=True,
+                        pending_device_uuid="11111111-2222-4333-8444-555555555555",
+                        pending_cloud_url="https://demo.supabase.co",
+                        device_name="Retry PC",
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(attempts["reg"], 2)
+                self.assertEqual(store.get_sync_summary()["synced"], 1)
+                self.assertEqual(store.get_sync_summary()["unsynced_total"], 0)
+                hb_call = next(body for name, body in events if name == "POST:agent-heartbeat")
+                self.assertIn("telemetry_snapshot", hb_call)
+            finally:
+                client.close()
+
+            # Pastikan 409 DeviceConflictError menghentikan worker dengan exit code 1
+            creds.clear()
+
+            def conflict_transport(
+                url: str,
+                _method: str,
+                _headers: dict[str, str],
+                _body: dict | None,
+                _timeout: float,
+            ) -> tuple[int, dict]:
+                if url.endswith("agent-register-anonymous-device"):
+                    return 409, {"detail": "UUID perangkat sudah terdaftar aktif."}
+                return 404, {"detail": "Unknown"}
+
+            conflict_client = CloudSyncClient(store=store, credential_store=creds, transport=conflict_transport)
+            try:
+                conflict_code = run_worker_loop(
+                    collector=collector,
+                    local_store=store,
+                    sync_client=conflict_client,
+                    device_info=device_info,
+                    poll_interval_seconds=2.0,
+                    heartbeat_interval_seconds=20.0,
+                    stop_event=threading.Event(),
+                    logger=logger,
+                    max_iterations=1,
+                    no_browser=True,
+                    pending_device_uuid="11111111-2222-4333-8444-555555555555",
+                    pending_cloud_url="https://demo.supabase.co",
+                )
+                self.assertEqual(conflict_code, 1)
+            finally:
+                conflict_client.close()
 
 
 if __name__ == "__main__":

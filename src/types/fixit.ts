@@ -245,14 +245,56 @@ export interface CloudDevice {
   processor_name: string | null;
   agent_version: string;
   status: 'active' | 'offline' | 'revoked' | string;
+  claim_status?: 'unclaimed' | 'guest_claimed' | 'account_linked' | string;
   is_online: boolean;
   effective_online: boolean;
   heartbeat_timeout_seconds: number;
   paired_at: string;
+  claimed_at?: string | null;
   last_seen_at: string;
   last_sync_at: string | null;
+  latest_telemetry?: HardwareSnapshot | null;
+  latest_telemetry_at?: string | null;
   revoked_at: string | null;
   diagnoses_count?: number;
+}
+
+export interface GuestSessionInfo {
+  device_id: string;
+  device_name: string;
+  guest_session_token: string;
+  realtime_topic: string;
+  expires_at: string;
+}
+
+export interface ClaimDeviceResponse {
+  mode: 'guest_claimed' | 'account_linked';
+  device_id: string;
+  device_name: string;
+  operating_system: string;
+  os_family: string;
+  claim_status: string;
+  guest_session_token?: string;
+  realtime_topic?: string;
+  expires_at?: string;
+}
+
+export interface GuestHubStatusResponse {
+  device: CloudDevice;
+  jobs: DiagnosisJob[];
+  diagnoses: CloudDiagnosisSummary[];
+  total_synced_diagnoses: number;
+  realtime_topic: string;
+  expires_at: string;
+  server_time: string;
+}
+
+export interface LinkDeviceResponse {
+  linked: boolean;
+  device_id: string;
+  device_name: string;
+  claim_status: string;
+  migrated_diagnoses_count: number;
 }
 
 export interface CloudPairingCodeResponse {
@@ -264,7 +306,7 @@ export interface CloudPairingCodeResponse {
 
 export interface DiagnosisJob {
   id: string;
-  user_id: string;
+  user_id: string | null;
   device_id: string;
   category_id: string | null;
   requested_symptoms: string[];

@@ -11,18 +11,32 @@ import {
 } from './authService.ts';
 import {
   cancelCloudDiagnosisJob,
+  cancelGuestDiagnosisJob,
+  claimDeviceToken,
   createCloudDiagnosisJob,
   createCloudPairingCode,
   deleteCloudDiagnosis,
   disconnectCloudDevice,
+  disconnectGuestSession,
   fetchCloudDevices,
   fetchCloudDiagnoses,
   fetchCloudDiagnosisDetail,
   fetchCloudDiagnosisJobs,
   fetchCloudSyncStatus,
+  fetchGuestDashboardStatus,
+  fetchGuestDiagnosisDetail,
   isDeviceOnline,
+  linkGuestDeviceToAccount,
+  revokeGuestDevice,
   saveWebDiagnosisToSupabase,
+  startGuestDiagnosisJob,
 } from './cloudApi.ts';
+import {
+  clearGuestSession,
+  getCachedGuestSession,
+  loadGuestSession,
+  saveGuestSession,
+} from './guestSession.ts';
 import {subscribeCloudUpdates} from './realtimeClient.ts';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -589,6 +603,312 @@ test('subscribeCloudUpdates subscribes to diagnosis_jobs, diagnoses, and devices
     callbacks.forEach((cb) => cb());
     assert.equal(realtimeUpdates, 3);
     unsubRealtime();
+  } finally {
+    if (originalWindowDesc) {
+      Object.defineProperty(globalThis, 'window', originalWindowDesc);
+    } else {
+      delete (globalThis as {window?: unknown}).window;
+    }
+  }
+});
+
+test('guestSession stores, loads, and expires guest session in memory without touching localStorage/sessionStorage', async () => {
+  await clearGuestSession();
+  assert.equal(getCachedGuestSession(), null);
+  assert.equal(await loadGuestSession(), null);
+
+  await saveGuestSession({
+    device_id: 'dev-guest-1',
+    device_name: 'Laptop Tamu',
+    guest_session_token: 'fxt_guest_demo_token_123',
+    realtime_topic: 'fixit:guest:topic1',
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+  });
+
+  const cached = getCachedGuestSession();
+  assert.equal(cached?.device_id, 'dev-guest-1');
+  const loaded = await loadGuestSession();
+  assert.equal(loaded?.guest_session_token, 'fxt_guest_demo_token_123');
+
+  // Expired session automatically clears
+  await saveGuestSession({
+    device_id: 'dev-guest-expired',
+    device_name: 'Expired',
+    guest_session_token: 'fxt_guest_expired_123',
+    realtime_topic: 'fixit:guest:topic2',
+    expires_at: new Date(Date.now() - 5_000).toISOString(),
+  });
+  assert.equal(getCachedGuestSession(), null);
+  assert.equal(await loadGuestSession(), null);
+  await clearGuestSession();
+});
+
+test('cloudApi handles zero-config claim-device, guest-device-hub actions, and link-device-to-account', async () => {
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevKey = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+  process.env.VITE_SUPABASE_URL = 'https://demo.supabase.co';
+  process.env.VITE_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_demo';
+
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{
+    url: string;
+    headers: Record<string, string>;
+    body: Record<string, unknown>;
+  }> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body =
+      typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    calls.push({url, headers, body});
+
+    if (url.endsWith('/functions/v1/claim-device')) {
+      if (headers.Authorization === 'Bearer sb_jwt_123') {
+        return jsonResponse({
+          mode: 'account_linked',
+          device_id: 'dev-zc-1',
+          device_name: 'Laptop Kerja',
+          claim_status: 'account_linked',
+        });
+      }
+      return jsonResponse({
+        mode: 'guest_claimed',
+        device_id: 'dev-zc-1',
+        device_name: 'Laptop Kerja',
+        claim_status: 'guest_claimed',
+        guest_session_token: 'fxt_guest_abc',
+        realtime_topic: 'fixit:guest:dev-zc-1',
+        expires_at: '2027-01-01T00:00:00Z',
+      });
+    }
+
+    if (url.endsWith('/functions/v1/guest-device-hub')) {
+      if (headers['X-Guest-Session'] !== 'fxt_guest_abc') {
+        return jsonResponse({detail: 'Sesi tamu tidak valid.'}, 401);
+      }
+      if (body.action === 'status') {
+        return jsonResponse({
+          device: {
+            id: 'dev-zc-1',
+            user_id: '',
+            device_name: 'Laptop Kerja',
+            os_family: 'windows',
+            os_name: 'Windows 11',
+            os_version: '10.0.22631',
+            architecture: 'AMD64',
+            hostname: 'FIXIT-PC',
+            agent_version: '2.0.0',
+            status: 'active',
+            claim_status: 'guest_claimed',
+            is_online: true,
+            effective_online: true,
+            heartbeat_timeout_seconds: 60,
+            paired_at: '2026-12-10T08:00:00Z',
+            last_seen_at: new Date().toISOString(),
+            last_sync_at: null,
+            revoked_at: null,
+            diagnoses_count: 1,
+          },
+          jobs: [],
+          diagnoses: [],
+          realtime_topic: 'fixit:guest:dev-zc-1',
+        });
+      }
+      if (body.action === 'start_diagnosis') {
+        return jsonResponse({
+          job: {
+            id: 'job-guest-1',
+            user_id: null,
+            device_id: 'dev-zc-1',
+            category_id: 'performa',
+            requested_symptoms: body.symptom_ids,
+            status: 'pending',
+            requested_at: '2026-12-10T08:00:00Z',
+            claimed_at: null,
+            started_at: null,
+            completed_at: null,
+            expires_at: '2026-12-10T08:10:00Z',
+            result_id: null,
+            error_code: null,
+            error_message: null,
+            created_at: '2026-12-10T08:00:00Z',
+            updated_at: '2026-12-10T08:00:00Z',
+          },
+        });
+      }
+      if (body.action === 'diagnosis_detail') {
+        return jsonResponse({
+          diagnosis: {
+            id: 'diag-guest-1',
+            diagnosis_id: 'diag-guest-1',
+            device_id: 'dev-zc-1',
+            device_name: 'Laptop Kerja',
+            device_os_name: 'Windows 11',
+            hostname: 'FIXIT-PC',
+            category_id: 'performa',
+            source_type: 'local_agent',
+            status: 'full_match',
+            agent_version: '2.0.0',
+            knowledge_base_version: '2026.12.1',
+            symptom_count: 1,
+            selected_symptoms: [],
+            unknown_symptoms: [],
+            collected_facts: ['G01'],
+            evidence: [],
+            unsupported_sensors: [],
+            telemetry_snapshot: null,
+            matched_rules: [],
+            matched_rule_count: 0,
+            matched_rule_ids: [],
+            top_conclusion: null,
+            highest_match_pct: 100,
+            inference_trace: [],
+            formula_explanation: '',
+            summary_message: 'OK',
+            diagnosed_at: '2026-12-10T08:02:00Z',
+            synced_at: '2026-12-10T08:02:01Z',
+            created_at: '2026-12-10T08:02:00Z',
+          },
+        });
+      }
+      if (body.action === 'cancel_job') {
+        return jsonResponse({
+          cancelled: true,
+          job: {id: 'job-guest-1', status: 'cancelled', completed_at: '2026-12-10T08:03:00Z'},
+        });
+      }
+      if (body.action === 'end_guest_session') {
+        return jsonResponse({ended: true, device_id: 'dev-zc-1'});
+      }
+      if (body.action === 'revoke_device') {
+        return jsonResponse({disconnected: true, revoked: true, device_id: 'dev-zc-1'});
+      }
+    }
+
+    if (url.endsWith('/functions/v1/link-device-to-account')) {
+      return jsonResponse({
+        linked: true,
+        device_id: 'dev-zc-1',
+        device_name: 'Laptop Kerja',
+        migrated_diagnoses_count: 2,
+      });
+    }
+
+    return jsonResponse({detail: 'Not found'}, 404);
+  }) as typeof fetch;
+
+  const {client} = createMockSupabaseClient();
+
+  try {
+    const guestClaim = await claimDeviceToken('fxt_claim_123');
+    assert.equal(guestClaim.mode, 'guest_claimed');
+    assert.equal(guestClaim.guest_session_token, 'fxt_guest_abc');
+
+    const accountClaim = await claimDeviceToken('fxt_claim_456', 'sb_jwt_123');
+    assert.equal(accountClaim.mode, 'account_linked');
+
+    const hubStatus = await fetchGuestDashboardStatus('fxt_guest_abc');
+    assert.equal(hubStatus.device.id, 'dev-zc-1');
+
+    const startedJob = await startGuestDiagnosisJob('fxt_guest_abc', {
+      categoryId: 'performa',
+      symptomIds: ['g01', 'INVALID', 't01'],
+    });
+    assert.equal(startedJob.id, 'job-guest-1');
+    const startCall = calls.find((c) => c.body.action === 'start_diagnosis');
+    assert.deepEqual(startCall?.body.symptom_ids, ['G01', 'T01']);
+
+    const guestDiag = await fetchGuestDiagnosisDetail('fxt_guest_abc', 'diag-guest-1');
+    assert.equal(guestDiag.id, 'diag-guest-1');
+
+    const cancelled = await cancelGuestDiagnosisJob('fxt_guest_abc', 'job-guest-1');
+    assert.equal(cancelled.cancelled, true);
+
+    const ended = await disconnectGuestSession('fxt_guest_abc');
+    assert.equal(ended.ended, true);
+
+    const revoked = await revokeGuestDevice('fxt_guest_abc');
+    assert.equal(revoked.revoked, true);
+
+    const linked = await linkGuestDeviceToAccount(
+      'sb_jwt_123',
+      {guestSessionToken: 'fxt_guest_abc'},
+      client,
+    );
+    assert.equal(linked.linked, true);
+    assert.equal(linked.migrated_diagnoses_count, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+    else process.env.VITE_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
+
+test('subscribeCloudUpdates subscribes to isolated guest broadcast topic and receives events', () => {
+  const originalWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+    },
+  });
+
+  try {
+    const channelsJoined: string[] = [];
+    const broadcastEvents: string[] = [];
+    const callbacks: Array<() => void> = [];
+    let modeReported = '';
+    let updates = 0;
+
+    const mockGuestRealtime = {
+      channel(topic: string) {
+        channelsJoined.push(topic);
+        const ch = {
+          on(_type: string, filter: {event?: string}, cb: () => void) {
+            if (filter?.event) broadcastEvents.push(filter.event);
+            callbacks.push(cb);
+            return ch;
+          },
+          subscribe(statusCb: (status: string) => void) {
+            statusCb('SUBSCRIBED');
+            return ch;
+          },
+        };
+        return ch;
+      },
+      async removeChannel() {
+        return 'ok';
+      },
+    } as unknown as SupabaseClient;
+
+    const unsub = subscribeCloudUpdates({
+      enabled: true,
+      supabaseClient: mockGuestRealtime,
+      guestRealtimeTopic: 'fixit:guest:isolated-1',
+      onModeChange: (mode) => {
+        modeReported = mode;
+      },
+      onUpdate: () => {
+        updates += 1;
+      },
+    });
+
+    assert.equal(modeReported, 'supabase_realtime');
+    assert.deepEqual(channelsJoined, ['fixit:guest:isolated-1']);
+    assert.deepEqual(broadcastEvents, [
+      'device_updated',
+      'job_created',
+      'job_claimed',
+      'job_updated',
+      'diagnosis_synced',
+    ]);
+    callbacks.forEach((cb) => cb());
+    assert.equal(updates, 5);
+    unsub();
   } finally {
     if (originalWindowDesc) {
       Object.defineProperty(globalThis, 'window', originalWindowDesc);

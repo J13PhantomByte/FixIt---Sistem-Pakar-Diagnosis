@@ -6,8 +6,17 @@ import {
   VALID_SYMPTOM_CODES,
 } from '../_shared/knowledgeBaseCatalog.ts';
 import {checkRateLimit} from '../_shared/rateLimit.ts';
-import {getServiceClient, verifyDeviceCredential} from '../_shared/supabase.ts';
-import {cleanText, isValidUuid, readJsonBody} from '../_shared/validation.ts';
+import {
+  getServiceClient,
+  notifyGuestDeviceSessions,
+  verifyDeviceCredential,
+} from '../_shared/supabase.ts';
+import {
+  cleanText,
+  isValidUuid,
+  readJsonBody,
+  sanitizeTelemetrySnapshot,
+} from '../_shared/validation.ts';
 
 function asArray(val: unknown): unknown[] {
   return Array.isArray(val) ? val : [];
@@ -350,16 +359,25 @@ Deno.serve(async (req: Request): Promise<Response> => {
       .eq('device_id', device.id);
   }
 
+  const telemetrySnapshot = sanitizeTelemetrySnapshot(body.telemetry_snapshot);
+  const devicePatch: Record<string, unknown> = {
+    last_seen_at: nowIso,
+    last_sync_at: nowIso,
+    is_online: true,
+    device_status: 'active',
+    agent_version: agentVersion,
+  };
+  if (telemetrySnapshot) {
+    devicePatch.latest_telemetry = telemetrySnapshot;
+    devicePatch.latest_telemetry_at = nowIso;
+  }
+
   await serviceClient
     .from('devices')
-    .update({
-      last_seen_at: nowIso,
-      last_sync_at: nowIso,
-      is_online: true,
-      device_status: 'active',
-      agent_version: agentVersion,
-    })
+    .update(devicePatch)
     .eq('id', device.id);
+
+  await notifyGuestDeviceSessions(serviceClient, device.id, 'diagnosis_synced');
 
   return jsonResponse(
     {

@@ -11,6 +11,7 @@ __pycache__/
 .venv*/
 agent/build/
 agent/dist/
+agent/build_config.json
 agent/installer/Output/
 backend/data/*.db*
 supabase/.temp/

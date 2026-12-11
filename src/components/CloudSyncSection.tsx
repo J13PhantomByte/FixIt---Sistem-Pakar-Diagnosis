@@ -9,17 +9,23 @@ import {
 } from '../services/authService';
 import {
   cancelCloudDiagnosisJob,
+  cancelGuestDiagnosisJob,
   createCloudDiagnosisJob,
   createCloudPairingCode,
   disconnectCloudDevice,
+  disconnectGuestSession,
   fetchCloudDiagnoses,
   fetchCloudDiagnosisDetail,
   fetchCloudDiagnosisJobs,
   fetchCloudSyncStatus,
+  fetchGuestDashboardStatus,
+  fetchGuestDiagnosisDetail,
   isDeviceOnline,
   loginCloudUser,
   logoutCloudUser,
   registerCloudUser,
+  revokeGuestDevice,
+  startGuestDiagnosisJob,
 } from '../services/cloudApi';
 import {subscribeCloudUpdates, type RealtimeMode} from '../services/realtimeClient';
 import type {
@@ -32,12 +38,21 @@ import type {
   DiagnosisJob,
   DiagnosisJobStatus,
   DiagnosisResponse,
+  GuestSessionInfo,
 } from '../types/fixit';
 import {DiagnosisResultView} from './DiagnosisResultView';
+import {HardwareTelemetryGrid} from './HardwareTelemetryGrid';
 
 interface CloudSyncSectionProps {
   cloudUser: CloudUser | null;
   cloudAccessToken: string | null;
+  guestSession?: GuestSessionInfo | null;
+  claimingDevice?: boolean;
+  claimNotice?: string | null;
+  claimError?: string | null;
+  cloudRefreshNonce?: number;
+  onClearClaimFeedback?: () => void;
+  onClearGuestSession?: () => void;
   passwordRecoveryMode?: boolean;
   onClearPasswordRecovery?: () => void;
   onAuthenticated: (user: CloudUser, accessToken: string) => void;
@@ -113,9 +128,44 @@ function getJobStatusMeta(status: DiagnosisJobStatus): {
   }
 }
 
+function toDiagnosisResponse(detail: CloudDiagnosisDetail): DiagnosisResponse {
+  const validStatus =
+    detail.status === 'full_match' ||
+    detail.status === 'partial_match' ||
+    detail.status === 'no_match' ||
+    detail.status === 'no_valid_symptoms'
+      ? detail.status
+      : 'no_match';
+  return {
+    diagnosis_id: detail.diagnosis_id,
+    timestamp: detail.diagnosed_at,
+    history_id: detail.id,
+    created_at: detail.synced_at,
+    source_type: detail.source_type,
+    status: validStatus,
+    category_id: detail.category_id,
+    selected_symptoms: detail.selected_symptoms,
+    unknown_symptoms: detail.unknown_symptoms,
+    collected_facts: detail.collected_facts,
+    evidence: detail.evidence,
+    unsupported_sensors: detail.unsupported_sensors,
+    matched_rules: detail.matched_rules,
+    inference_trace: detail.inference_trace,
+    formula_explanation: detail.formula_explanation,
+    summary_message: detail.summary_message,
+  };
+}
+
 export function CloudSyncSection({
   cloudUser,
   cloudAccessToken,
+  guestSession = null,
+  claimingDevice = false,
+  claimNotice = null,
+  claimError = null,
+  cloudRefreshNonce = 0,
+  onClearClaimFeedback,
+  onClearGuestSession,
   passwordRecoveryMode = false,
   onClearPasswordRecovery,
   onAuthenticated,
@@ -151,7 +201,6 @@ export function CloudSyncSection({
   const [generatingCode, setGeneratingCode] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  // Remote diagnosis job trigger state
   const [selectedJobDeviceId, setSelectedJobDeviceId] = useState<string>('');
   const [selectedJobCategory, setSelectedJobCategory] = useState<string>('');
   const [selectedJobSymptoms, setSelectedJobSymptoms] = useState<string[]>([]);
@@ -170,6 +219,9 @@ export function CloudSyncSection({
   const supabaseReady = isSupabaseConfigured();
   const supabaseUrl = getSupabaseConfig().url;
 
+  const isAuthenticatedMode = Boolean(cloudUser && cloudAccessToken);
+  const isGuestMode = !isAuthenticatedMode && Boolean(guestSession);
+
   const activeDevices = useMemo(() => devices.filter((dev) => dev.status !== 'revoked'), [devices]);
 
   const filteredOptionalSymptoms = useMemo(() => {
@@ -187,12 +239,10 @@ export function CloudSyncSection({
     });
   }, [selectedJobCategory, symptomSearch]);
 
-  const loadCloudData = useCallback(
+  const loadAccountData = useCallback(
     async (silent = false) => {
       if (!cloudAccessToken || !cloudUser) return;
-      if (!silent) {
-        setDashboardLoading(true);
-      }
+      if (!silent) setDashboardLoading(true);
       setDashboardError(null);
       try {
         const [statusRes, jobList, diagList] = await Promise.all([
@@ -218,40 +268,98 @@ export function CloudSyncSection({
             : 'Gagal memuat status perangkat, job diagnosis, dan riwayat dari Supabase.',
         );
       } finally {
-        if (!silent) {
-          setDashboardLoading(false);
-        }
+        if (!silent) setDashboardLoading(false);
       }
     },
     [cloudAccessToken, cloudUser, onLoggedOut, selectedDeviceFilter],
   );
 
-  useEffect(() => {
-    if (!cloudAccessToken || !cloudUser) {
-      setSyncStatus(null);
-      setDevices([]);
-      setJobs([]);
-      setDiagnoses([]);
-      setSelectedDetail(null);
-      setPairingCodeInfo(null);
-      setTrackedJobId(null);
-      return;
-    }
-    setProfileNameInput(cloudUser.display_name);
-    void loadCloudData(false);
-  }, [cloudAccessToken, cloudUser, loadCloudData]);
+  const loadGuestData = useCallback(
+    async (silent = false) => {
+      if (!guestSession) return;
+      if (!silent) setDashboardLoading(true);
+      setDashboardError(null);
+      try {
+        const status = await fetchGuestDashboardStatus(guestSession.guest_session_token);
+        const online = isDeviceOnline(status.device);
+        setDevices([status.device]);
+        setJobs(status.jobs);
+        setDiagnoses(status.diagnoses);
+        setSyncStatus({
+          scope: 'guest',
+          total_devices: 1,
+          active_devices: status.device.status !== 'revoked' ? 1 : 0,
+          online_devices: online ? 1 : 0,
+          total_synced_diagnoses: status.total_synced_diagnoses,
+          last_synced_at: status.device.last_sync_at,
+          devices: [status.device],
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onClearGuestSession?.();
+          setDashboardError('Sesi tamu perangkat telah berakhir atau dicabut.');
+          return;
+        }
+        setDashboardError(
+          err instanceof ApiError ? err.message : 'Gagal memuat status perangkat tamu dari cloud.',
+        );
+      } finally {
+        if (!silent) setDashboardLoading(false);
+      }
+    },
+    [guestSession, onClearGuestSession],
+  );
 
   useEffect(() => {
-    if (!cloudAccessToken || !cloudUser) return;
-    return subscribeCloudUpdates({
-      enabled: true,
-      onUpdate: () => {
-        void loadCloudData(true);
-      },
-      onModeChange: setRealtimeMode,
-      pollIntervalMs: 3000,
-    });
-  }, [cloudAccessToken, cloudUser, loadCloudData]);
+    if (isAuthenticatedMode && cloudUser) {
+      setProfileNameInput(cloudUser.display_name);
+      void loadAccountData(false);
+      return;
+    }
+    if (isGuestMode) {
+      void loadGuestData(false);
+      return;
+    }
+    setSyncStatus(null);
+    setDevices([]);
+    setJobs([]);
+    setDiagnoses([]);
+    setSelectedDetail(null);
+    setPairingCodeInfo(null);
+    setTrackedJobId(null);
+  }, [
+    isAuthenticatedMode,
+    isGuestMode,
+    cloudUser,
+    cloudRefreshNonce,
+    loadAccountData,
+    loadGuestData,
+  ]);
+
+  useEffect(() => {
+    if (isAuthenticatedMode) {
+      return subscribeCloudUpdates({
+        enabled: true,
+        onUpdate: () => {
+          void loadAccountData(true);
+        },
+        onModeChange: setRealtimeMode,
+        pollIntervalMs: 3000,
+      });
+    }
+    if (isGuestMode && guestSession) {
+      return subscribeCloudUpdates({
+        enabled: true,
+        guestRealtimeTopic: guestSession.realtime_topic,
+        onUpdate: () => {
+          void loadGuestData(true);
+        },
+        onModeChange: setRealtimeMode,
+        pollIntervalMs: 2500,
+      });
+    }
+    return () => {};
+  }, [isAuthenticatedMode, isGuestMode, guestSession, loadAccountData, loadGuestData]);
 
   useEffect(() => {
     if (activeDevices.length === 0) {
@@ -267,15 +375,20 @@ export function CloudSyncSection({
 
   const handleViewDetail = useCallback(
     async (diagnosisId: string) => {
-      if (!cloudAccessToken) return;
       setLoadingDetailId(diagnosisId);
       setDashboardError(null);
       try {
-        const detail = await fetchCloudDiagnosisDetail(cloudAccessToken, diagnosisId);
-        setSelectedDetail(detail);
-        window.setTimeout(() => {
-          detailRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
-        }, 50);
+        const detail = cloudAccessToken
+          ? await fetchCloudDiagnosisDetail(cloudAccessToken, diagnosisId)
+          : guestSession
+            ? await fetchGuestDiagnosisDetail(guestSession.guest_session_token, diagnosisId)
+            : null;
+        if (detail) {
+          setSelectedDetail(detail);
+          window.setTimeout(() => {
+            detailRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
+          }, 50);
+        }
       } catch (err) {
         setDashboardError(
           err instanceof ApiError ? err.message : 'Gagal memuat detail diagnosis cloud.',
@@ -284,7 +397,7 @@ export function CloudSyncSection({
         setLoadingDetailId(null);
       }
     },
-    [cloudAccessToken],
+    [cloudAccessToken, guestSession],
   );
 
   useEffect(() => {
@@ -384,6 +497,33 @@ export function CloudSyncSection({
     onLoggedOut();
   };
 
+  const handleEndGuestSession = async () => {
+    if (!guestSession) return;
+    setDashboardError(null);
+    try {
+      await disconnectGuestSession(guestSession.guest_session_token);
+    } catch {
+      // Tetap bersihkan sesi lokal walau sesi server sudah kedaluwarsa
+    }
+    onClearGuestSession?.();
+  };
+
+  const handleRevokeGuestDevice = async () => {
+    if (!guestSession) return;
+    setDisconnectingId(guestSession.device_id);
+    setDashboardError(null);
+    try {
+      await revokeGuestDevice(guestSession.guest_session_token);
+      onClearGuestSession?.();
+    } catch (err) {
+      setDashboardError(
+        err instanceof ApiError ? err.message : 'Gagal mencabut perangkat dari sesi tamu.',
+      );
+    } finally {
+      setDisconnectingId(null);
+    }
+  };
+
   const handleGeneratePairingCode = async () => {
     if (!cloudAccessToken) return;
     setGeneratingCode(true);
@@ -408,7 +548,7 @@ export function CloudSyncSection({
     setDashboardError(null);
     try {
       await disconnectCloudDevice(cloudAccessToken, deviceId);
-      await loadCloudData(true);
+      await loadAccountData(true);
     } catch (err) {
       setDashboardError(
         err instanceof ApiError ? err.message : 'Gagal mencabut akses perangkat dari akun.',
@@ -431,18 +571,24 @@ export function CloudSyncSection({
   };
 
   const handleCreateDiagnosisJob = async () => {
-    if (!selectedJobDeviceId) {
-      setDashboardError('Pilih perangkat Windows Agent yang sudah dipasangkan terlebih dahulu.');
+    if (!isGuestMode && !selectedJobDeviceId) {
+      setDashboardError('Pilih perangkat Windows Agent terlebih dahulu.');
       return;
     }
     setCreatingJob(true);
     setDashboardError(null);
     try {
-      const created = await createCloudDiagnosisJob({
-        deviceId: selectedJobDeviceId,
-        categoryId: selectedJobCategory || null,
-        symptomIds: selectedJobSymptoms,
-      });
+      const created =
+        isGuestMode && guestSession
+          ? await startGuestDiagnosisJob(guestSession.guest_session_token, {
+              categoryId: selectedJobCategory || null,
+              symptomIds: selectedJobSymptoms,
+            })
+          : await createCloudDiagnosisJob({
+              deviceId: selectedJobDeviceId,
+              categoryId: selectedJobCategory || null,
+              symptomIds: selectedJobSymptoms,
+            });
       setTrackedJobId(created.id);
       setJobs((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
       setSelectedJobSymptoms([]);
@@ -457,12 +603,16 @@ export function CloudSyncSection({
   };
 
   const handleCancelJob = async (jobId: string) => {
-    if (!cloudAccessToken) return;
     setCancellingJobId(jobId);
     setDashboardError(null);
     try {
-      await cancelCloudDiagnosisJob(cloudAccessToken, jobId);
-      await loadCloudData(true);
+      if (isGuestMode && guestSession) {
+        await cancelGuestDiagnosisJob(guestSession.guest_session_token, jobId);
+        await loadGuestData(true);
+      } else if (cloudAccessToken) {
+        await cancelCloudDiagnosisJob(cloudAccessToken, jobId);
+        await loadAccountData(true);
+      }
     } catch (err) {
       setDashboardError(err instanceof ApiError ? err.message : 'Gagal membatalkan job diagnosis.');
     } finally {
@@ -485,6 +635,150 @@ export function CloudSyncSection({
     }
   };
 
+  const renderOptionalAuthForm = (heading: string, subcopy: string, submitLabel: string) => (
+    <div className="rounded-xl border border-[#263859] bg-[#0A1120] p-5">
+      <div className="mb-3 space-y-1">
+        <h3 className="text-base font-bold text-[#F8FAFC]">{heading}</h3>
+        <p className="text-xs leading-relaxed text-[#94A3B8]">{subcopy}</p>
+      </div>
+
+      <div className="flex flex-wrap gap-2 border-b border-[#263859] pb-3">
+        <button
+          type="button"
+          onClick={() => {
+            setAuthMode('login');
+            setAuthError(null);
+            setAuthNotice(null);
+          }}
+          className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold transition-colors ${
+            authMode === 'login'
+              ? 'bg-[#06B6D4] text-[#04121E]'
+              : 'border border-[#263859] bg-[#111C33] text-[#CBD5E1] hover:border-[#22D3EE]'
+          }`}
+        >
+          Masuk Akun
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setAuthMode('register');
+            setAuthError(null);
+            setAuthNotice(null);
+          }}
+          className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold transition-colors ${
+            authMode === 'register'
+              ? 'bg-[#06B6D4] text-[#04121E]'
+              : 'border border-[#263859] bg-[#111C33] text-[#CBD5E1] hover:border-[#22D3EE]'
+          }`}
+        >
+          Daftar Akun Baru
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setAuthMode('forgot');
+            setAuthError(null);
+            setAuthNotice(null);
+          }}
+          className={`min-h-[38px] rounded-lg px-3 text-xs font-medium transition-colors ${
+            authMode === 'forgot'
+              ? 'border border-[#22D3EE] bg-[#182642] text-[#22D3EE]'
+              : 'border border-[#263859] bg-[#111C33] text-[#94A3B8] hover:text-[#F8FAFC]'
+          }`}
+        >
+          Lupa Kata Sandi
+        </button>
+      </div>
+
+      <form onSubmit={handleAuthSubmit} className="mt-4 space-y-3.5">
+        {authMode === 'register' ? (
+          <div>
+            <label htmlFor="cloud-name-input" className="block text-xs font-medium text-[#CBD5E1]">
+              Nama Tampilan
+            </label>
+            <input
+              id="cloud-name-input"
+              type="text"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder="Contoh: Teknisi Lab PC"
+              className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
+            />
+          </div>
+        ) : null}
+
+        <div>
+          <label htmlFor="cloud-email-input" className="block text-xs font-medium text-[#CBD5E1]">
+            Email
+          </label>
+          <input
+            id="cloud-email-input"
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="nama@domain.com"
+            className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
+          />
+        </div>
+
+        {authMode !== 'forgot' ? (
+          <div>
+            <label
+              htmlFor="cloud-password-input"
+              className="block text-xs font-medium text-[#CBD5E1]"
+            >
+              Kata Sandi {authMode === 'register' ? '(minimal 8 karakter)' : ''}
+            </label>
+            <input
+              id="cloud-password-input"
+              type="password"
+              required
+              minLength={authMode === 'register' ? 8 : 1}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
+            />
+          </div>
+        ) : null}
+
+        {authNotice ? (
+          <div
+            role="status"
+            className="rounded-lg border border-[#14B8A6]/50 bg-[#111C33] px-3.5 py-2.5 text-xs text-[#34D399]"
+          >
+            {authNotice}
+          </div>
+        ) : null}
+
+        {authError ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-[#FB7185]/50 bg-[#111C33] px-3.5 py-2.5 text-xs text-[#FB7185]"
+          >
+            {authError}
+          </div>
+        ) : null}
+
+        <button
+          type="submit"
+          disabled={authLoading || !supabaseReady}
+          className="inline-flex min-h-[44px] w-full items-center justify-center rounded-lg bg-[#06B6D4] px-4 py-2 text-sm font-semibold text-[#04121E] transition-colors hover:bg-[#22D3EE] disabled:opacity-50"
+        >
+          {authLoading
+            ? 'Memproses...'
+            : authMode === 'register'
+              ? 'Daftar Akun & Sinkronkan'
+              : authMode === 'forgot'
+                ? 'Kirim Tautan Reset Kata Sandi'
+                : submitLabel}
+        </button>
+      </form>
+    </div>
+  );
+
+  // 1. Password recovery view
   if (passwordRecoveryMode && cloudAccessToken && cloudUser) {
     return (
       <section
@@ -547,34 +841,73 @@ export function CloudSyncSection({
     );
   }
 
-  if (!cloudUser || !cloudAccessToken) {
+  // 2. Zero-Config Onboarding (neither authenticated nor claimed guest device)
+  if (!isAuthenticatedMode && !isGuestMode) {
     return (
       <section
         aria-labelledby="cloud-sync-auth-heading"
         className="rounded-xl border border-[#263859] bg-[#111C33] p-5 sm:p-6"
       >
+        {claimingDevice ? (
+          <div
+            role="status"
+            className="mb-5 rounded-lg border border-[#22D3EE]/50 bg-[#0D212F] px-4 py-3 text-xs text-[#22D3EE]"
+          >
+            Menghubungkan perangkat Anda secara otomatis ke dashboard browser ini...
+          </div>
+        ) : null}
+
+        {claimError ? (
+          <div
+            role="alert"
+            className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#FB7185]/50 bg-[#0A1120] px-4 py-3 text-xs text-[#FB7185]"
+          >
+            <span>{claimError}</span>
+            {onClearClaimFeedback ? (
+              <button
+                type="button"
+                onClick={onClearClaimFeedback}
+                className="text-xs font-semibold underline"
+              >
+                Tutup
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
-          <div className="space-y-3 lg:col-span-6">
+          <div className="space-y-4 lg:col-span-6">
             <p className="font-mono-tabular text-xs font-medium text-[#14B8A6]">
-              Supabase Cloud · Arsitektur Client-Server HTTPS
+              Zero-Config Automatic Agent · Tanpa Login & Tanpa Pairing
             </p>
             <h2 id="cloud-sync-auth-heading" className="text-xl font-bold text-[#F8FAFC]">
-              Dashboard Perangkat & Eksekusi Diagnosis Cloud
+              Diagnosis Otomatis Langsung dari Windows Agent
             </h2>
             <p className="text-sm leading-relaxed text-[#CBD5E1]">
-              Website dan aplikasi desktop{' '}
+              Anda tidak perlu membuat akun atau mengetik kode pairing terlebih dahulu. Unduh dan
+              jalankan{' '}
               <code className="font-mono-tabular text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>{' '}
-              berkomunikasi penuh lewat HTTPS ke Supabase Cloud tanpa membuka port lokal ataupun
-              izin jaringan browser. Cukup masuk ke akun FixIt Anda, pasangkan PC Windows melalui
-              kode pairing sekali pakai, lalu jalankan diagnosis dari mana saja.
+              di bawah — Agent otomatis mendeteksi perangkat keras, menjalankan mesin Forward
+              Chaining lokal, dan membuka dashboard ini dengan sesi perangkat terisolasi.
             </p>
-            <ul className="space-y-1.5 text-xs text-[#94A3B8]">
+
+            <ol className="space-y-2.5 rounded-lg border border-[#263859] bg-[#0A1120] p-4 text-xs leading-relaxed text-[#CBD5E1]">
               <li>
-                • Mesin Forward Chaining & pembacaan sensor berjalan lokal di komputer pengguna.
+                <strong className="font-mono-tabular text-[#22D3EE]">01.</strong> Unduh & klik dua
+                kali <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code> pada PC
+                Windows Anda.
               </li>
-              <li>• Status Online/Offline, antrean job, dan hasil tampil via Supabase Realtime.</li>
-              <li>• Seluruh data perangkat & hasil dilindungi Row Level Security (RLS).</li>
-            </ul>
+              <li>
+                <strong className="font-mono-tabular text-[#22D3EE]">02.</strong> Agent otomatis
+                mendaftarkan perangkat, memindai CPU/RAM/Disk/Baterai/Suhu, dan mengirim hasil ke
+                cloud melalui HTTPS.
+              </li>
+              <li>
+                <strong className="font-mono-tabular text-[#22D3EE]">03.</strong> Browser terbuka
+                otomatis menampilkan telemetri live, pemicu diagnosis ulang, dan riwayat perangkat.
+              </li>
+            </ol>
+
             {!supabaseReady ? (
               <div
                 role="alert"
@@ -586,183 +919,28 @@ export function CloudSyncSection({
             ) : null}
           </div>
 
-          <div className="rounded-xl border border-[#263859] bg-[#0A1120] p-5 lg:col-span-6">
-            <div className="flex flex-wrap gap-2 border-b border-[#263859] pb-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode('login');
-                  setAuthError(null);
-                  setAuthNotice(null);
-                }}
-                className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold transition-colors ${
-                  authMode === 'login'
-                    ? 'bg-[#06B6D4] text-[#04121E]'
-                    : 'border border-[#263859] bg-[#111C33] text-[#CBD5E1] hover:border-[#22D3EE]'
-                }`}
-              >
-                Masuk Akun
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode('register');
-                  setAuthError(null);
-                  setAuthNotice(null);
-                }}
-                className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold transition-colors ${
-                  authMode === 'register'
-                    ? 'bg-[#06B6D4] text-[#04121E]'
-                    : 'border border-[#263859] bg-[#111C33] text-[#CBD5E1] hover:border-[#22D3EE]'
-                }`}
-              >
-                Daftar Akun Baru
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode('forgot');
-                  setAuthError(null);
-                  setAuthNotice(null);
-                }}
-                className={`min-h-[38px] rounded-lg px-3 text-xs font-medium transition-colors ${
-                  authMode === 'forgot'
-                    ? 'border border-[#22D3EE] bg-[#182642] text-[#22D3EE]'
-                    : 'border border-[#263859] bg-[#111C33] text-[#94A3B8] hover:text-[#F8FAFC]'
-                }`}
-              >
-                Lupa Kata Sandi
-              </button>
-            </div>
-
-            <form onSubmit={handleAuthSubmit} className="mt-4 space-y-3.5">
-              {authMode === 'register' ? (
-                <div>
-                  <label
-                    htmlFor="cloud-name-input"
-                    className="block text-xs font-medium text-[#CBD5E1]"
-                  >
-                    Nama Tampilan
-                  </label>
-                  <input
-                    id="cloud-name-input"
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Contoh: Teknisi Lab PC"
-                    className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
-                  />
-                </div>
-              ) : null}
-
-              <div>
-                <label
-                  htmlFor="cloud-email-input"
-                  className="block text-xs font-medium text-[#CBD5E1]"
-                >
-                  Email
-                </label>
-                <input
-                  id="cloud-email-input"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="nama@domain.com"
-                  className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
-                />
-              </div>
-
-              {authMode !== 'forgot' ? (
-                <div>
-                  <label
-                    htmlFor="cloud-password-input"
-                    className="block text-xs font-medium text-[#CBD5E1]"
-                  >
-                    Kata Sandi {authMode === 'register' ? '(minimal 8 karakter)' : ''}
-                  </label>
-                  <input
-                    id="cloud-password-input"
-                    type="password"
-                    required
-                    minLength={authMode === 'register' ? 8 : 1}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
-                  />
-                </div>
-              ) : null}
-
-              {authNotice ? (
-                <div
-                  role="status"
-                  className="rounded-lg border border-[#14B8A6]/50 bg-[#111C33] px-3.5 py-2.5 text-xs text-[#34D399]"
-                >
-                  {authNotice}
-                </div>
-              ) : null}
-
-              {authError ? (
-                <div
-                  role="alert"
-                  className="rounded-lg border border-[#FB7185]/50 bg-[#111C33] px-3.5 py-2.5 text-xs text-[#FB7185]"
-                >
-                  {authError}
-                </div>
-              ) : null}
-
-              <button
-                type="submit"
-                disabled={authLoading || !supabaseReady}
-                className="inline-flex min-h-[44px] w-full items-center justify-center rounded-lg bg-[#06B6D4] px-4 py-2 text-sm font-semibold text-[#04121E] transition-colors hover:bg-[#22D3EE] disabled:opacity-50"
-              >
-                {authLoading
-                  ? 'Memproses...'
-                  : authMode === 'register'
-                    ? 'Buat Akun Supabase & Buka Dashboard'
-                    : authMode === 'forgot'
-                      ? 'Kirim Tautan Reset Kata Sandi'
-                      : 'Masuk ke Dashboard Cloud'}
-              </button>
-            </form>
+          <div className="lg:col-span-6">
+            {renderOptionalAuthForm(
+              'Masuk / Daftar Akun (Opsional)',
+              'Akun hanya diperlukan jika Anda ingin mengakses riwayat perangkat yang sama dari browser atau komputer lain.',
+              'Masuk ke Akun FixIt',
+            )}
           </div>
         </div>
       </section>
     );
   }
 
+  // 3. Connected Dashboard Hub (supports both Guest Mode and Authenticated Account Mode)
   const deviceLookup = new Map(devices.map((dev) => [dev.id, dev]));
   const activeJobCount = jobs.filter(
     (job) => job.status === 'pending' || job.status === 'claimed' || job.status === 'running',
   ).length;
-  const selectedJobDevice = deviceLookup.get(selectedJobDeviceId) ?? null;
+  const selectedJobDevice =
+    deviceLookup.get(selectedJobDeviceId) ?? activeDevices[0] ?? devices[0] ?? null;
 
   const detailAsDiagnosisResponse: DiagnosisResponse | null = selectedDetail
-    ? {
-        diagnosis_id: selectedDetail.diagnosis_id,
-        timestamp: selectedDetail.diagnosed_at,
-        history_id: selectedDetail.id,
-        created_at: selectedDetail.synced_at,
-        source_type: selectedDetail.source_type,
-        status:
-          selectedDetail.status === 'full_match' ||
-          selectedDetail.status === 'partial_match' ||
-          selectedDetail.status === 'no_match' ||
-          selectedDetail.status === 'no_valid_symptoms'
-            ? selectedDetail.status
-            : 'no_match',
-        category_id: selectedDetail.category_id,
-        selected_symptoms: selectedDetail.selected_symptoms,
-        unknown_symptoms: selectedDetail.unknown_symptoms,
-        collected_facts: selectedDetail.collected_facts,
-        evidence: selectedDetail.evidence,
-        unsupported_sensors: selectedDetail.unsupported_sensors,
-        matched_rules: selectedDetail.matched_rules,
-        inference_trace: selectedDetail.inference_trace,
-        formula_explanation: selectedDetail.formula_explanation,
-        summary_message: selectedDetail.summary_message,
-      }
+    ? toDiagnosisResponse(selectedDetail)
     : null;
 
   return (
@@ -771,49 +949,129 @@ export function CloudSyncSection({
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#263859] pb-4">
           <div>
             <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs text-[#94A3B8]">
-              <span className="font-semibold text-[#34D399]">Akun Supabase Aktif</span>
-              <span aria-hidden="true">·</span>
-              <span className="text-[#E2E8F0]">{cloudUser.display_name}</span>
-              <span aria-hidden="true">({cloudUser.email})</span>
+              {isAuthenticatedMode && cloudUser ? (
+                <>
+                  <span className="font-semibold text-[#34D399]">Akun Supabase Aktif</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#E2E8F0]">{cloudUser.display_name}</span>
+                  <span aria-hidden="true">({cloudUser.email})</span>
+                </>
+              ) : (
+                <>
+                  <span className="font-semibold text-[#22D3EE]">Mode Tamu Terisolasi</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#E2E8F0]">
+                    {selectedJobDevice?.device_name ??
+                      guestSession?.device_name ??
+                      'Perangkat Lokal'}
+                  </span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span className="text-[#22D3EE]">
                 {realtimeMode === 'supabase_realtime'
                   ? 'Supabase Realtime Aktif'
-                  : 'Pembaruan Otomatis (3d)'}
+                  : 'Pembaruan Otomatis'}
               </span>
             </div>
             <h2 id="cloud-hub-heading" className="mt-2 text-xl font-bold text-[#F8FAFC]">
-              Hub Perangkat & Diagnosis Cloud Real-Time
+              {isAuthenticatedMode
+                ? 'Hub Perangkat & Diagnosis Cloud Real-Time'
+                : 'Dashboard Perangkat Otomatis (Mode Tamu)'}
             </h2>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setEditingProfile((prev) => !prev)}
-              className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#22D3EE]"
-            >
-              {editingProfile ? 'Tutup Profil' : 'Ubah Profil'}
-            </button>
+            {isAuthenticatedMode ? (
+              <button
+                type="button"
+                onClick={() => setEditingProfile((prev) => !prev)}
+                className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#22D3EE]"
+              >
+                {editingProfile ? 'Tutup Profil' : 'Ubah Profil'}
+              </button>
+            ) : null}
+
             <button
               type="button"
               disabled={dashboardLoading}
-              onClick={() => void loadCloudData(false)}
+              onClick={() =>
+                void (isAuthenticatedMode ? loadAccountData(false) : loadGuestData(false))
+              }
               className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#182642] px-4 py-2 text-xs font-semibold text-[#F1F5F9] hover:border-[#22D3EE] disabled:opacity-50"
             >
-              {dashboardLoading ? 'Menyegarkan...' : 'Segarkan Cloud'}
+              {dashboardLoading ? 'Menyegarkan...' : 'Segarkan'}
             </button>
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#0A1120] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#FB7185] hover:text-[#FB7185]"
-            >
-              Keluar
-            </button>
+
+            {isAuthenticatedMode ? (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#0A1120] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#FB7185] hover:text-[#FB7185]"
+              >
+                Keluar
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleEndGuestSession()}
+                  className="inline-flex min-h-[42px] items-center rounded-lg border border-[#263859] bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#22D3EE]"
+                >
+                  Tutup Sesi Browser
+                </button>
+                <button
+                  type="button"
+                  disabled={disconnectingId === guestSession?.device_id}
+                  onClick={() => void handleRevokeGuestDevice()}
+                  className="inline-flex min-h-[42px] items-center rounded-lg border border-[#FB7185]/40 bg-[#0A1120] px-3.5 py-2 text-xs font-medium text-[#FB7185] hover:bg-[#1E1424] disabled:opacity-50"
+                >
+                  {disconnectingId === guestSession?.device_id
+                    ? 'Mencabut...'
+                    : 'Putuskan Perangkat'}
+                </button>
+              </>
+            )}
           </div>
         </div>
 
-        {editingProfile ? (
+        {claimNotice ? (
+          <div
+            role="status"
+            className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#14B8A6]/50 bg-[#0A1120] px-4 py-3 text-xs text-[#34D399]"
+          >
+            <span>{claimNotice}</span>
+            {onClearClaimFeedback ? (
+              <button
+                type="button"
+                onClick={onClearClaimFeedback}
+                className="text-xs font-semibold underline"
+              >
+                Tutup
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {claimError ? (
+          <div
+            role="alert"
+            className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#FB7185]/50 bg-[#0A1120] px-4 py-3 text-xs text-[#FB7185]"
+          >
+            <span>{claimError}</span>
+            {onClearClaimFeedback ? (
+              <button
+                type="button"
+                onClick={onClearClaimFeedback}
+                className="text-xs font-semibold underline"
+              >
+                Tutup
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {isAuthenticatedMode && editingProfile ? (
           <form
             onSubmit={handleSaveProfileName}
             className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-[#263859] bg-[#0A1120] p-4"
@@ -853,12 +1111,24 @@ export function CloudSyncSection({
 
         <dl className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-3.5">
-            <dt className="text-xs text-[#94A3B8]">Perangkat Online</dt>
+            <dt className="text-xs text-[#94A3B8]">
+              {isGuestMode ? 'Status Perangkat' : 'Perangkat Online'}
+            </dt>
             <dd className="mt-1 font-mono-tabular text-xl font-bold text-[#34D399]">
-              {syncStatus?.online_devices ?? 0}
-              <span className="ml-1.5 text-xs font-normal text-[#94A3B8]">
-                / {syncStatus?.active_devices ?? 0} aktif
-              </span>
+              {isGuestMode ? (
+                selectedJobDevice && isDeviceOnline(selectedJobDevice) ? (
+                  'Online'
+                ) : (
+                  <span className="text-[#FBBF24]">Offline</span>
+                )
+              ) : (
+                <>
+                  {syncStatus?.online_devices ?? 0}
+                  <span className="ml-1.5 text-xs font-normal text-[#94A3B8]">
+                    / {syncStatus?.active_devices ?? 0} aktif
+                  </span>
+                </>
+              )}
             </dd>
           </div>
           <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-3.5">
@@ -870,7 +1140,7 @@ export function CloudSyncSection({
           <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-3.5">
             <dt className="text-xs text-[#94A3B8]">Diagnosis Tersimpan</dt>
             <dd className="mt-1 font-mono-tabular text-xl font-bold text-[#22D3EE]">
-              {syncStatus?.total_synced_diagnoses ?? 0}
+              {syncStatus?.total_synced_diagnoses ?? diagnoses.length}
             </dd>
           </div>
           <div className="rounded-lg border border-[#263859] bg-[#0A1120] p-3.5">
@@ -890,7 +1160,19 @@ export function CloudSyncSection({
           </div>
         ) : null}
 
-        {/* 1. Remote Diagnosis Trigger Panel */}
+        {/* Live Hardware Telemetry Snapshot */}
+        {selectedJobDevice ? (
+          <div className="mt-5">
+            <HardwareTelemetryGrid
+              deviceName={selectedJobDevice.device_name}
+              telemetry={selectedJobDevice.latest_telemetry}
+              telemetryAt={selectedJobDevice.latest_telemetry_at}
+              effectiveOnline={isDeviceOnline(selectedJobDevice)}
+            />
+          </div>
+        ) : null}
+
+        {/* Remote Diagnosis Trigger Panel */}
         <div className="mt-5 rounded-lg border border-[#22D3EE]/40 bg-[#0A1120] p-4 sm:p-5">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#263859] pb-3">
             <div>
@@ -901,18 +1183,18 @@ export function CloudSyncSection({
                 Jalankan Diagnosis pada PC Agent
               </h3>
               <p className="mt-1 text-xs text-[#94A3B8]">
-                Pilih PC yang sudah terhubung. Agent akan memindai sensor CPU, RAM, disk, GPU,
-                baterai, dan jaringan secara lokal menggunakan mesin Forward Chaining, lalu mengirim
-                hasilnya ke dashboard ini secara otomatis.
+                Agent memindai sensor CPU, RAM, disk, GPU, baterai, dan jaringan secara lokal
+                menggunakan mesin Forward Chaining, lalu mengirim hasilnya otomatis ke dashboard
+                ini.
               </p>
             </div>
           </div>
 
           {activeDevices.length === 0 ? (
             <p className="mt-4 rounded-lg border border-[#263859] bg-[#111C33] p-3.5 text-xs text-[#94A3B8]">
-              Belum ada perangkat aktif. Buat Kode Pairing di bagian bawah terlebih dahulu dan
-              jalankan <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code> di
-              komputer Windows Anda.
+              Belum ada perangkat aktif. Jalankan{' '}
+              <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code> pada komputer
+              Windows Anda untuk menghubungkan perangkat secara otomatis.
             </p>
           ) : (
             <div className="mt-4 space-y-4">
@@ -924,8 +1206,9 @@ export function CloudSyncSection({
                   <select
                     id="job-device-select"
                     value={selectedJobDeviceId}
+                    disabled={isGuestMode && activeDevices.length <= 1}
                     onChange={(e) => setSelectedJobDeviceId(e.target.value)}
-                    className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-xs text-[#F8FAFC]"
+                    className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-xs text-[#F8FAFC] disabled:opacity-80"
                   >
                     {activeDevices.map((dev) => {
                       const online = isDeviceOnline(dev);
@@ -972,9 +1255,10 @@ export function CloudSyncSection({
               {selectedJobDevice && !isDeviceOnline(selectedJobDevice) ? (
                 <div className="rounded-lg border border-[#FBBF24]/40 bg-[#1F1A12] px-3.5 py-2.5 text-xs text-[#FBBF24]">
                   Perangkat <strong>{selectedJobDevice.device_name}</strong> sedang{' '}
-                  <strong>Offline</strong>. Anda tetap bisa mengirim permintaan; job akan menunggu
-                  hingga 10 menit dan langsung dieksekusi begitu jendela terminal Agent dijalankan
-                  di PC tersebut.
+                  <strong>Offline</strong>. Pastikan{' '}
+                  <code className="font-mono-tabular">FixIt-Diagnostic-Agent.exe</code> terbuka di
+                  komputer target; permintaan yang dikirim akan dieksekusi segera setelah Agent
+                  aktif kembali.
                 </div>
               ) : null}
 
@@ -1036,7 +1320,7 @@ export function CloudSyncSection({
           )}
         </div>
 
-        {/* 2. Live Cloud Diagnosis Job Tracker */}
+        {/* Live Cloud Diagnosis Job Tracker */}
         {jobs.length > 0 ? (
           <div className="mt-5 space-y-3">
             <h3 className="text-sm font-bold text-[#F8FAFC]">
@@ -1080,7 +1364,7 @@ export function CloudSyncSection({
                       </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                       {job.status === 'completed' && job.result_id ? (
                         <button
                           type="button"
@@ -1111,180 +1395,187 @@ export function CloudSyncSection({
           </div>
         ) : null}
 
-        {/* 3. Device Pairing Card */}
-        <div className="mt-5 rounded-lg border border-[#263859] bg-[#0A1120] p-4">
-          <h3 className="text-sm font-bold text-[#F8FAFC]">
-            Pasangkan Perangkat Baru (Windows .exe Agent)
-          </h3>
-          <p className="mt-1 text-xs text-[#94A3B8]">
-            Buat kode pairing sekali pakai (berlaku 10 menit). Anda dapat membuka langsung{' '}
-            <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code> dan memasukkan Cloud
-            URL serta kode pairing di terminal interaktif, atau jalankan perintah CLI di bawah ini.
-          </p>
+        {/* Optional Account Linking Card when in Guest Mode */}
+        {isGuestMode ? (
+          <div className="mt-6 rounded-xl border border-[#22D3EE]/30 bg-[#0D1A2D] p-5">
+            {renderOptionalAuthForm(
+              'Simpan Perangkat & Riwayat ke Akun FixIt (Opsional)',
+              'Masuk atau daftar akun jika Anda ingin menautkan perangkat ini beserta seluruh riwayat diagnosisnya secara permanen ke akun Anda.',
+              'Masuk & Tautkan Perangkat Ini',
+            )}
+          </div>
+        ) : null}
 
-          <div className="mt-3 flex flex-wrap items-end gap-3">
-            <div className="min-w-[220px] flex-1">
-              <label htmlFor="device-label-input" className="block text-xs text-[#CBD5E1]">
-                Nama Label Perangkat (Opsional)
-              </label>
-              <input
-                id="device-label-input"
-                type="text"
-                maxLength={80}
-                value={deviceLabelInput}
-                onChange={(e) => setDeviceLabelInput(e.target.value)}
-                placeholder="Contoh: Laptop Kerja Windows 11"
-                className="mt-1 min-h-[42px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#22D3EE]"
-              />
+        {/* Authenticated Registered Devices List + Optional Advanced Pairing */}
+        {isAuthenticatedMode ? (
+          <>
+            <div className="mt-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#F8FAFC]">
+                  Daftar Perangkat Terdaftar ({devices.length})
+                </h3>
+                {devices.length > 0 ? (
+                  <select
+                    aria-label="Filter diagnosis berdasarkan perangkat"
+                    value={selectedDeviceFilter}
+                    onChange={(e) => setSelectedDeviceFilter(e.target.value)}
+                    className="min-h-[38px] rounded-lg border border-[#263859] bg-[#0A1120] px-3 text-xs text-[#E2E8F0]"
+                  >
+                    <option value="">Semua Perangkat</option>
+                    {devices.map((dev) => (
+                      <option key={dev.id} value={dev.id}>
+                        {dev.device_name} ({dev.hostname})
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+              </div>
+
+              {devices.length === 0 ? (
+                <p className="rounded-lg border border-[#263859] bg-[#0A1120] p-4 text-xs text-[#94A3B8]">
+                  Belum ada perangkat tertaut ke akun ini. Jalankan{' '}
+                  <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code> pada PC Windows
+                  Anda — browser akan menautkan perangkat secara otomatis ke akun yang sedang masuk.
+                </p>
+              ) : (
+                <div className="grid gap-3 md:grid-cols-2">
+                  {devices.map((dev) => {
+                    const isRevoked = dev.status === 'revoked';
+                    const online = isDeviceOnline(dev);
+                    const statusLabel = isRevoked ? 'Dicabut' : online ? 'Online' : 'Offline';
+                    const statusClass = isRevoked
+                      ? 'text-[#FB7185]'
+                      : online
+                        ? 'text-[#34D399]'
+                        : 'text-[#FBBF24]';
+
+                    return (
+                      <article
+                        key={dev.id}
+                        className="flex flex-col justify-between gap-3 rounded-lg border border-[#263859] bg-[#0A1120] p-4"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="truncate text-sm font-bold text-[#F8FAFC]">
+                              {dev.device_name}
+                            </h4>
+                            <span
+                              className={`font-mono-tabular text-xs font-semibold ${statusClass}`}
+                            >
+                              {statusLabel}
+                            </span>
+                          </div>
+                          <p className="mt-1 font-mono-tabular text-xs text-[#94A3B8]">
+                            {dev.os_name} · {dev.hostname} · Agent v{dev.agent_version}
+                          </p>
+                          {dev.processor_name ? (
+                            <p className="mt-1 truncate text-xs text-[#CBD5E1]">
+                              CPU: {dev.processor_name}
+                            </p>
+                          ) : null}
+                          <p className="mt-1.5 text-xs text-[#94A3B8]">
+                            Heartbeat: {formatDateTime(dev.last_seen_at)} · Sync:{' '}
+                            {formatDateTime(dev.last_sync_at)} · {dev.diagnoses_count ?? 0}{' '}
+                            diagnosis
+                          </p>
+                        </div>
+
+                        {!isRevoked ? (
+                          <div className="flex flex-wrap justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={disconnectingId === dev.id}
+                              onClick={() => void handleDisconnectDevice(dev.id)}
+                              className="inline-flex min-h-[36px] items-center rounded border border-[#FB7185]/40 bg-[#111C33] px-3 text-xs font-medium text-[#FB7185] hover:bg-[#1E1424] disabled:opacity-50"
+                            >
+                              {disconnectingId === dev.id
+                                ? 'Mencabut...'
+                                : 'Putuskan & Cabut Perangkat'}
+                            </button>
+                          </div>
+                        ) : null}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            <button
-              type="button"
-              disabled={generatingCode}
-              onClick={() => void handleGeneratePairingCode()}
-              className="inline-flex min-h-[42px] items-center justify-center rounded-lg bg-[#06B6D4] px-4 py-2 text-xs font-semibold text-[#04121E] hover:bg-[#22D3EE] disabled:opacity-50"
-            >
-              {generatingCode ? 'Membuat Kode...' : 'Buat Kode Pairing Cloud'}
-            </button>
-          </div>
-
-          {pairingCodeInfo ? (
-            <div className="mt-4 space-y-2 rounded-lg border border-[#14B8A6]/40 bg-[#111C33] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-[#CBD5E1]">Kode Pairing Anda:</span>
-                <span className="font-mono-tabular text-lg font-bold tracking-widest text-[#22D3EE]">
-                  {pairingCodeInfo.pairing_code}
-                </span>
-              </div>
-              <p className="text-xs text-[#94A3B8]">
-                Tempelkan Cloud URL{' '}
-                <code className="font-mono-tabular text-[#E2E8F0]">{edgeTargetUrl}</code> dan kode
-                di atas ke terminal Agent, atau jalankan perintah berikut:
+            <details className="mt-5 rounded-lg border border-[#263859] bg-[#0A1120] p-4">
+              <summary className="cursor-pointer text-xs font-semibold text-[#CBD5E1] hover:text-[#22D3EE]">
+                Tautan CLI Manual (Opsional / Mode Headless)
+              </summary>
+              <p className="mt-2 text-xs text-[#94A3B8]">
+                Untuk penggunaan standar, cukup klik dua kali{' '}
+                <code className="text-[#22D3EE]">FixIt-Diagnostic-Agent.exe</code>. Gunakan kode
+                pairing manual di bawah hanya jika menjalankan Agent pada server atau terminal tanpa
+                browser.
               </p>
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#263859] bg-[#0A1120] p-2.5">
-                <code className="overflow-x-auto font-mono-tabular text-xs text-[#E2E8F0]">
-                  {pairCommand}
-                </code>
+              <div className="mt-3 flex flex-wrap items-end gap-3">
+                <div className="min-w-[220px] flex-1">
+                  <label htmlFor="device-label-input" className="block text-xs text-[#CBD5E1]">
+                    Nama Label Perangkat (Opsional)
+                  </label>
+                  <input
+                    id="device-label-input"
+                    type="text"
+                    maxLength={80}
+                    value={deviceLabelInput}
+                    onChange={(e) => setDeviceLabelInput(e.target.value)}
+                    placeholder="Contoh: Server Lab Windows"
+                    className="mt-1 min-h-[40px] w-full rounded-lg border border-[#263859] bg-[#111C33] px-3 text-xs text-[#F8FAFC] placeholder:text-[#64748B]"
+                  />
+                </div>
                 <button
                   type="button"
-                  onClick={() => void handleCopyCommand()}
-                  className="inline-flex min-h-[34px] shrink-0 items-center rounded border border-[#263859] bg-[#182642] px-3 text-xs font-medium text-[#22D3EE] hover:border-[#22D3EE]"
+                  disabled={generatingCode}
+                  onClick={() => void handleGeneratePairingCode()}
+                  className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-[#22D3EE]/50 bg-[#111C33] px-4 py-2 text-xs font-semibold text-[#22D3EE] hover:bg-[#182642] disabled:opacity-50"
                 >
-                  {copiedCmd ? 'Tersalin' : 'Salin Perintah'}
+                  {generatingCode ? 'Membuat Kode...' : 'Buat Kode Pairing CLI'}
                 </button>
               </div>
-            </div>
-          ) : null}
-        </div>
+              {pairingCodeInfo ? (
+                <div className="mt-3 space-y-2 rounded-lg border border-[#14B8A6]/40 bg-[#111C33] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-[#CBD5E1]">Kode Pairing CLI:</span>
+                    <span className="font-mono-tabular text-base font-bold tracking-widest text-[#22D3EE]">
+                      {pairingCodeInfo.pairing_code}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#263859] bg-[#0A1120] p-2.5">
+                    <code className="overflow-x-auto font-mono-tabular text-xs text-[#E2E8F0]">
+                      {pairCommand}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCommand()}
+                      className="inline-flex min-h-[34px] shrink-0 items-center rounded border border-[#263859] bg-[#182642] px-3 text-xs font-medium text-[#22D3EE] hover:border-[#22D3EE]"
+                    >
+                      {copiedCmd ? 'Tersalin' : 'Salin Perintah'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </details>
+          </>
+        ) : null}
 
-        {/* 4. Registered Devices Grid */}
-        <div className="mt-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-bold text-[#F8FAFC]">
-              Daftar Perangkat Terdaftar ({devices.length})
-            </h3>
-            {devices.length > 0 ? (
-              <select
-                aria-label="Filter diagnosis berdasarkan perangkat"
-                value={selectedDeviceFilter}
-                onChange={(e) => setSelectedDeviceFilter(e.target.value)}
-                className="min-h-[38px] rounded-lg border border-[#263859] bg-[#0A1120] px-3 text-xs text-[#E2E8F0]"
-              >
-                <option value="">Semua Perangkat</option>
-                {devices.map((dev) => (
-                  <option key={dev.id} value={dev.id}>
-                    {dev.device_name} ({dev.hostname})
-                  </option>
-                ))}
-              </select>
-            ) : null}
-          </div>
-
-          {devices.length === 0 ? (
-            <p className="rounded-lg border border-[#263859] bg-[#0A1120] p-4 text-xs text-[#94A3B8]">
-              Belum ada perangkat terpasang. Buat Kode Pairing Cloud di atas lalu pasangkan dari
-              FixIt Diagnostic Agent (.exe).
-            </p>
-          ) : (
-            <div className="grid gap-3 md:grid-cols-2">
-              {devices.map((dev) => {
-                const isRevoked = dev.status === 'revoked';
-                const online = isDeviceOnline(dev);
-                const statusLabel = isRevoked ? 'Dicabut' : online ? 'Online' : 'Offline';
-                const statusClass = isRevoked
-                  ? 'text-[#FB7185]'
-                  : online
-                    ? 'text-[#34D399]'
-                    : 'text-[#FBBF24]';
-
-                return (
-                  <article
-                    key={dev.id}
-                    className="flex flex-col justify-between gap-3 rounded-lg border border-[#263859] bg-[#0A1120] p-4"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <h4 className="truncate text-sm font-bold text-[#F8FAFC]">
-                          {dev.device_name}
-                        </h4>
-                        <span className={`font-mono-tabular text-xs font-semibold ${statusClass}`}>
-                          {statusLabel}
-                        </span>
-                      </div>
-                      <p className="mt-1 font-mono-tabular text-xs text-[#94A3B8]">
-                        {dev.os_name} · {dev.hostname} · Agent v{dev.agent_version}
-                      </p>
-                      {dev.processor_name ? (
-                        <p className="mt-1 truncate text-xs text-[#CBD5E1]">
-                          CPU: {dev.processor_name}
-                        </p>
-                      ) : null}
-                      <p className="mt-1.5 text-xs text-[#94A3B8]">
-                        Heartbeat: {formatDateTime(dev.last_seen_at)} · Sync:{' '}
-                        {formatDateTime(dev.last_sync_at)} · {dev.diagnoses_count ?? 0} diagnosis
-                      </p>
-                    </div>
-
-                    {!isRevoked ? (
-                      <div className="flex flex-wrap justify-end gap-2">
-                        <button
-                          type="button"
-                          disabled={disconnectingId === dev.id}
-                          onClick={() => void handleDisconnectDevice(dev.id)}
-                          className="inline-flex min-h-[36px] items-center rounded border border-[#FB7185]/40 bg-[#111C33] px-3 text-xs font-medium text-[#FB7185] hover:bg-[#1E1424] disabled:opacity-50"
-                        >
-                          {disconnectingId === dev.id
-                            ? 'Mencabut...'
-                            : 'Putuskan & Cabut Perangkat'}
-                        </button>
-                      </div>
-                    ) : null}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* 5. Synced Diagnosis History */}
+        {/* Synced Diagnosis History */}
         <div className="mt-6 space-y-3 border-t border-[#263859] pt-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-sm font-bold text-[#F8FAFC]">
               Hasil Diagnosis Tersinkronisasi ({diagnoses.length})
             </h3>
             <span className="text-xs text-[#94A3B8]">
-              Dijalankan oleh mesin Forward Chaining lokal pada masing-masing PC Agent
+              Dijalankan oleh mesin Forward Chaining lokal pada PC Agent
             </span>
           </div>
 
           {diagnoses.length === 0 ? (
             <p className="rounded-lg border border-[#263859] bg-[#0A1120] p-4 text-xs text-[#94A3B8]">
               Belum ada diagnosis yang tersimpan. Klik <strong>Minta Diagnosis Agent</strong> di
-              atas saat Agent online, atau jalankan{' '}
-              <code className="font-mono-tabular text-[#22D3EE]">
-                FixIt-Diagnostic-Agent.exe --diagnose-now
-              </code>{' '}
-              pada komputer target.
+              atas saat Agent online untuk memindai perangkat ini.
             </p>
           ) : (
             <div className="space-y-3">

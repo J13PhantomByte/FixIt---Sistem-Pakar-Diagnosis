@@ -17,6 +17,7 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
+from agent.config import DEFAULT_WEB_DASHBOARD_URL, resolve_cloud_config
 from agent.credentials import AgentCredentialStore
 from agent.local_store import LocalDiagnosisStore
 from agent.version import AGENT_VERSION
@@ -26,15 +27,11 @@ try:
 except ImportError:  # pragma: no cover - fallback stdlib saat httpx tidak terpasang
     httpx = None  # type: ignore[assignment]
 
-DEFAULT_WEB_DASHBOARD_URL = "https://fixit-ten-orcin.vercel.app"
-DEFAULT_CLOUD_API_URL = (
-    os.getenv("FIXIT_SUPABASE_URL")
-    or os.getenv("FIXIT_EDGE_FUNCTIONS_URL")
-    or os.getenv("FIXIT_CLOUD_API_URL")
-    or ""
-).strip()
+DEFAULT_CLOUD_API_URL = resolve_cloud_config()["supabase_url"]
 
-_SECRET_PATTERN = re.compile(r"(fxt_dev_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+)")
+_SECRET_PATTERN = re.compile(
+    r"(fxt_dev_[A-Za-z0-9_-]+|fxt_claim_[A-Za-z0-9_-]+|fxt_guest_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+)"
+)
 _logger = logging.getLogger("fixit.agent.sync")
 
 TransportFn = Callable[
@@ -43,8 +40,12 @@ TransportFn = Callable[
 ]
 
 
+class DeviceConflictError(RuntimeError):
+    """Dilempar ketika device_uuid sudah terdaftar aktif dan ditolak untuk registrasi ulang (409)."""
+
+
 def redact_secrets(text: str) -> str:
-    """Menyensor token perangkat atau header Bearer agar tidak pernah masuk log."""
+    """Menyensor token perangkat, claim token, guest token, atau header Bearer agar tidak pernah masuk log."""
     return _SECRET_PATTERN.sub("[REDACTED]", str(text or ""))
 
 
@@ -87,11 +88,7 @@ def compute_poll_backoff(consecutive_errors: int, base_interval_seconds: float =
 
 def _optional_publishable_headers() -> dict[str, str]:
     """Menambahkan header public `apikey` opsional bila dikonfigurasi (bukan service_role key)."""
-    key = (
-        os.getenv("FIXIT_SUPABASE_PUBLISHABLE_KEY")
-        or os.getenv("FIXIT_SUPABASE_ANON_KEY")
-        or ""
-    ).strip()
+    key = resolve_cloud_config().get("supabase_publishable_key", "").strip()
     if not key:
         return {}
     return {"apikey": key}
@@ -281,19 +278,167 @@ class CloudSyncClient:
             "heartbeat_interval_seconds": float(resp_body.get("heartbeat_interval_seconds") or 20.0),
         }
 
-    def send_heartbeat(self, device_info: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Mengirim sinyal heartbeat agar website menampilkan status perangkat Online secara akurat."""
+    def register_anonymous_device(
+        self,
+        device_uuid: str,
+        device_info: dict[str, Any],
+        cloud_api_url: str | None = None,
+        device_name: str | None = None,
+        telemetry_snapshot: dict[str, Any] | None = None,
+        issue_claim_token: bool = True,
+    ) -> dict[str, Any]:
+        """Mendaftarkan perangkat secara otomatis (zero-config) via `agent-register-anonymous-device`."""
+        resolved_url = (cloud_api_url or resolve_cloud_config().get("supabase_url") or "").strip()
+        edge_base = normalize_edge_functions_base_url(resolved_url)
+        clean_uuid = str(device_uuid or "").strip().lower()
+        if not clean_uuid:
+            raise ValueError("device_uuid wajib diisi untuk registrasi otomatis.")
+
+        payload: dict[str, Any] = {
+            "device_uuid": clean_uuid,
+            "device_name": device_name or device_info.get("hostname") or "FixIt Device",
+            "os_family": device_info.get("os_family", "windows"),
+            "os_name": device_info.get("os_name", "Windows"),
+            "operating_system": device_info.get("os_name", "Windows"),
+            "os_version": device_info.get("os_version", ""),
+            "architecture": device_info.get("architecture", "AMD64"),
+            "hostname": device_info.get("hostname", "unknown-host"),
+            "processor_name": device_info.get("processor_name") or "",
+            "agent_version": AGENT_VERSION,
+            "issue_claim_token": bool(issue_claim_token),
+        }
+        if telemetry_snapshot is not None:
+            payload["telemetry_snapshot"] = telemetry_snapshot
+
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **_optional_publishable_headers(),
+        }
+
+        status_code, resp_body = self._request(
+            f"{edge_base}/agent-register-anonymous-device",
+            "POST",
+            headers,
+            payload,
+        )
+        if status_code == 409:
+            detail = redact_secrets(
+                str(resp_body.get("detail") or "Perangkat dengan UUID ini sudah terdaftar aktif.")
+            )
+            raise DeviceConflictError(detail)
+
+        if status_code not in {200, 201}:
+            detail = redact_secrets(
+                str(
+                    resp_body.get("detail")
+                    or resp_body.get("message")
+                    or f"Registrasi otomatis gagal (HTTP {status_code})."
+                )
+            )
+            raise RuntimeError(detail)
+
+        device_id = str(resp_body.get("device_id") or "")
+        device_token = str(resp_body.get("device_token") or "")
+        if not device_id or not device_token:
+            raise RuntimeError("Respons registrasi perangkat tidak menyertakan kredensial perangkat.")
+
+        claim_status = str(resp_body.get("claim_status") or "unclaimed")
+        backend_used = self.credential_store.save(
+            {
+                "device_id": device_id,
+                "device_uuid": clean_uuid,
+                "device_token": device_token,
+                "credential_version": int(resp_body.get("credential_version") or 1),
+                "cloud_api_url": edge_base,
+                "device_name": resp_body.get("device_name") or payload["device_name"],
+                "claim_status": claim_status,
+                "user_email": "",
+                "paired_at": resp_body.get("paired_at") or "",
+            }
+        )
+        return {
+            "registered": True,
+            "device_id": device_id,
+            "device_uuid": clean_uuid,
+            "device_name": resp_body.get("device_name") or payload["device_name"],
+            "claim_status": claim_status,
+            "claim_token": resp_body.get("claim_token"),
+            "claim_expires_at": resp_body.get("claim_expires_at"),
+            "cloud_api_url": edge_base,
+            "credential_backend": backend_used,
+            "poll_interval_seconds": float(resp_body.get("poll_interval_seconds") or 2.5),
+            "heartbeat_interval_seconds": float(resp_body.get("heartbeat_interval_seconds") or 20.0),
+        }
+
+    def create_claim_token(self) -> dict[str, Any]:
+        """Meminta token klaim browser sekali pakai (5 menit) via `agent-create-claim-token`."""
+        creds = self.get_paired_credentials()
+        if not creds:
+            raise RuntimeError("Perangkat belum terdaftar ke cloud.")
+        edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
+        status_code, body = self._request(
+            f"{edge_base}/agent-create-claim-token",
+            "POST",
+            self._device_headers(creds),
+            {},
+        )
+        if status_code != 200 or not body.get("claim_token"):
+            detail = redact_secrets(str(body.get("detail") or f"Gagal membuat token klaim (HTTP {status_code})."))
+            raise RuntimeError(detail)
+        return {
+            "device_id": str(body.get("device_id") or creds["device_id"]),
+            "claim_token": str(body["claim_token"]),
+            "expires_at": body.get("expires_at"),
+            "expires_in_seconds": int(body.get("expires_in_seconds") or 300),
+            "claim_status": str(body.get("claim_status") or creds.get("claim_status") or "unclaimed"),
+        }
+
+    def rotate_credential(self) -> dict[str, Any]:
+        """Merotasi device_token secara aman via `agent-rotate-credential` dan memperbarui penyimpanan lokal."""
+        creds = self.get_paired_credentials()
+        if not creds:
+            raise RuntimeError("Perangkat belum memiliki kredensial aktif.")
+        edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
+        status_code, body = self._request(
+            f"{edge_base}/agent-rotate-credential",
+            "POST",
+            self._device_headers(creds),
+            {},
+        )
+        if status_code != 200 or not body.get("device_token"):
+            detail = redact_secrets(str(body.get("detail") or f"Rotasi kredensial gagal (HTTP {status_code})."))
+            raise RuntimeError(detail)
+
+        next_version = int(body.get("credential_version") or (int(creds.get("credential_version") or 1) + 1))
+        self.credential_store.update_token(str(body["device_token"]), next_version)
+        return {
+            "rotated": True,
+            "device_id": str(body.get("device_id") or creds["device_id"]),
+            "credential_version": next_version,
+            "rotated_at": body.get("rotated_at"),
+        }
+
+    def send_heartbeat(
+        self,
+        device_info: dict[str, Any] | None = None,
+        telemetry_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Mengirim sinyal heartbeat & snapshot telemetri ringkas agar website menampilkan status Online."""
         creds = self.get_paired_credentials()
         if not creds:
             return {"ok": False, "revoked": True, "detail": "Perangkat belum dipairing."}
 
         edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
         info = device_info or {}
-        payload = {
+        payload: dict[str, Any] = {
             "agent_version": AGENT_VERSION,
             "os_version": info.get("os_version", ""),
             "processor_name": info.get("processor_name") or "",
         }
+        if telemetry_snapshot is not None:
+            payload["telemetry_snapshot"] = telemetry_snapshot
+
         status_code, body = self._request(
             f"{edge_base}/agent-heartbeat",
             "POST",
@@ -304,6 +449,7 @@ class CloudSyncClient:
             return {
                 "ok": True,
                 "revoked": False,
+                "claim_status": str(body.get("claim_status") or creds.get("claim_status") or "unclaimed"),
                 "poll_interval_seconds": float(body.get("poll_interval_seconds") or 2.5),
                 "heartbeat_interval_seconds": float(body.get("heartbeat_interval_seconds") or 20.0),
                 "server_time": body.get("server_time"),
