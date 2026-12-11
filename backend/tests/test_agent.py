@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -486,12 +488,28 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                     self.assertIsNone(kwargs.get("pending_cloud_url"))
                     return 0
 
+                telemetry_calls: list[dict] = []
+
+                def fake_submit(
+                    _self: CloudSyncClient,
+                    telemetry: dict,
+                    **kwargs: object,
+                ) -> dict:
+                    telemetry_calls.append({"telemetry": telemetry, "kwargs": kwargs})
+                    return {
+                        "report_id": "rep-zc-1",
+                        "risk_level": "rendah",
+                        "matched_rules": [],
+                        "synced_at": "2026-12-11T10:00:00+00:00",
+                    }
+
                 try:
                     with (
                         patch("agent.credentials._win_read_generic_credential", return_value=None),
                         patch("agent.credentials._win_write_generic_credential", return_value=False),
                         patch("agent.credentials._win_delete_generic_credential", return_value=False),
                         patch.object(CloudSyncClient, "register_anonymous_device", fake_register),
+                        patch.object(CloudSyncClient, "submit_telemetry", fake_submit),
                         patch.object(
                             CloudSyncClient,
                             "flush_pending",
@@ -506,6 +524,7 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                     self.assertEqual(len(reg_calls), 1)
                     self.assertTrue(reg_calls[0]["issue_claim_token"])
                     self.assertIsNotNone(reg_calls[0]["telemetry_snapshot"])
+                    self.assertEqual(len(telemetry_calls), 1)
                     self.assertEqual(
                         opened_urls,
                         ["https://fixit-sistem-pakar-diagnosis.vercel.app/#agent?claim=fxt_claim_secret_browser_token_456"],
@@ -893,12 +912,28 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                             "credential_backend": "restricted_local_file",
                         }
 
+                    submitted_telemetry: list[dict] = []
+
+                    def fake_submit(
+                        _self: CloudSyncClient,
+                        telemetry: dict,
+                        **kwargs: object,
+                    ) -> dict:
+                        submitted_telemetry.append({"telemetry": telemetry, "kwargs": kwargs})
+                        return {
+                            "report_id": "rep-prod-1",
+                            "risk_level": "rendah",
+                            "matched_rules": [],
+                            "synced_at": "2026-12-11T10:00:00+00:00",
+                        }
+
                     with (
                         patch("agent.credentials._win_read_generic_credential", return_value=None),
                         patch("agent.credentials._win_write_generic_credential", return_value=False),
                         patch("agent.credentials._win_delete_generic_credential", return_value=False),
                         patch("builtins.input", side_effect=AssertionError("Agent must never prompt for input")),
                         patch.object(CloudSyncClient, "register_anonymous_device", fake_reg),
+                        patch.object(CloudSyncClient, "submit_telemetry", fake_submit),
                         patch.object(
                             CloudSyncClient,
                             "flush_pending",
@@ -911,6 +946,8 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                         exit_a = agent_main([])
                     self.assertEqual(exit_a, 0)
                     self.assertEqual(seen_cloud_urls, ["https://uzhgqasjjncnyqxypdvt.supabase.co"])
+                    self.assertEqual(len(submitted_telemetry), 1)
+                    self.assertIn("cpu", submitted_telemetry[0]["telemetry"])
                     self.assertEqual(
                         opened_urls,
                         ["https://fixit-sistem-pakar-diagnosis.vercel.app/#agent?claim=fxt_claim_prod_secret_888"],
@@ -921,10 +958,21 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                     self.assertIn("[CONFIG] Supabase configuration loaded.", out_a)
                     self.assertIn("[CLOUD] Connecting to FixIt Cloud...", out_a)
                     self.assertIn("[OK] Cloud configuration validated.", out_a)
-                    self.assertIn("[SCAN] Starting automatic hardware diagnosis...", out_a)
-                    self.assertIn("[ENGINE] Running Forward Chaining...", out_a)
+                    self.assertIn(
+                        "[SCAN] Collecting hardware telemetry (CPU, RAM, Disk, Battery, Network, Thermal)...",
+                        out_a,
+                    )
                     self.assertIn("[DEVICE] Registering or authenticating device...", out_a)
                     self.assertIn("[OK] Device authenticated.", out_a)
+                    self.assertIn(
+                        "[SYNC] Uploading telemetry to FixIt Cloud Edge Engine (TypeScript Forward Chaining)...",
+                        out_a,
+                    )
+                    self.assertIn(
+                        "[OK] Cloud diagnosis completed (Edge TypeScript) -> 0 rule(s) matched (risk: rendah).",
+                        out_a,
+                    )
+                    self.assertNotIn("[FALLBACK]", out_a)
                     self.assertNotIn("fxt_dev_prod_token_999", out_a)
                     self.assertNotIn("fxt_claim_prod_secret_888", out_a)
 
@@ -1651,6 +1699,267 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
             self.assertEqual(len(submitted_payloads), 1)
             self.assertEqual(submitted_payloads[0]["scan_session_id"], "scan-job-99")
             self.assertEqual(store.get_sync_summary()["synced"], 1)
+
+    def test_19_reproduce_supabase_gateway_404_correlation_duration_and_debug_trace(self) -> None:
+        from unittest.mock import patch
+
+        agent_logger = logging.getLogger("fixit.agent")
+        prev_handlers = list(agent_logger.handlers)
+        prev_level = agent_logger.level
+        prev_propagate = agent_logger.propagate
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                captured_headers: list[dict[str, str]] = []
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+
+                def gateway_404_request_with_meta(
+                    _self: CloudSyncClient,
+                    _url: str,
+                    _method: str,
+                    headers: dict[str, str],
+                    _body: dict | None = None,
+                    *,
+                    operation: str = "http_request",
+                ) -> tuple[int, dict, dict[str, str]]:
+                    captured_headers.append(dict(headers))
+                    return (
+                        404,
+                        {"code": "NOT_FOUND", "message": "Requested function was not found"},
+                        {
+                            "sb-error-code": "NOT_FOUND",
+                            "sb-request-id": "sb-req-demo-123",
+                            "x-correlation-id": headers.get("X-Correlation-Id", ""),
+                            "x-duration-ms": "115.3",
+                        },
+                    )
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"HOME": tmp_dir, "USERPROFILE": tmp_dir, "LOCALAPPDATA": tmp_dir},
+                        clear=False,
+                    ),
+                    patch("agent.credentials._win_read_generic_credential", return_value=None),
+                    patch("agent.credentials._win_write_generic_credential", return_value=False),
+                    patch("agent.credentials._win_delete_generic_credential", return_value=False),
+                    patch.object(CloudSyncClient, "_request_with_meta", gateway_404_request_with_meta),
+                    patch("agent.main.run_worker_loop", return_value=0),
+                    patch("sys.stdout", stdout_buf),
+                    patch("sys.stderr", stderr_buf),
+                ):
+                    code = agent_main(["--no-pause", "--no-browser", "--debug"])
+
+                self.assertEqual(code, 0)
+                self.assertGreaterEqual(len(captured_headers), 1)
+                self.assertTrue(captured_headers[0].get("X-Correlation-Id", "").startswith("agt_"))
+
+                err_text = stderr_buf.getvalue()
+                out_text = stdout_buf.getvalue()
+                log_file = (
+                    tmp_path / "FixItDiagnosticAgent" / "agent.log"
+                    if os.name == "nt"
+                    else tmp_path / ".fixit-agent" / "agent.log"
+                )
+                self.assertTrue(log_file.exists())
+                log_text = log_file.read_text(encoding="utf-8")
+
+                combined = f"{err_text}\n{log_text}"
+                self.assertIn("CloudEdgeFunctionError", combined)
+                self.assertIn("NOT_FOUND", combined)
+                self.assertIn("corr=agt_", combined)
+                self.assertIn("sb_req=sb-req-demo-123", combined)
+                self.assertIn("duration_ms=", combined)
+                self.assertIn("Sanitized exception traceback:", combined)
+                self.assertIn("[FALLBACK]", out_text)
+                self.assertIn("[OFFLINE-FALLBACK]", out_text)
+
+                for sensitive in (
+                    "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                    "Bearer ",
+                    "fxt_dev_",
+                ):
+                    self.assertNotIn(sensitive, out_text)
+                    self.assertNotIn(sensitive, err_text)
+                    self.assertNotIn(sensitive, log_text)
+
+                data_dir = (
+                    tmp_path / "FixItDiagnosticAgent"
+                    if os.name == "nt"
+                    else tmp_path / ".fixit-agent"
+                )
+                store = LocalDiagnosisStore(data_dir / "agent_sync.db")
+                summary = store.get_sync_summary()
+                self.assertEqual(summary["unsynced_total"], 1)
+        finally:
+            for handler in list(agent_logger.handlers):
+                handler.close()
+                agent_logger.removeHandler(handler)
+            for handler in prev_handlers:
+                agent_logger.addHandler(handler)
+            agent_logger.setLevel(prev_level)
+            agent_logger.propagate = prev_propagate
+
+    def test_20_option_a_startup_fallback_on_404_submit_telemetry_retry_and_probe_cloud(self) -> None:
+        from unittest.mock import patch
+
+        agent_logger = logging.getLogger("fixit.agent")
+        prev_handlers = list(agent_logger.handlers)
+        prev_level = agent_logger.level
+        prev_propagate = agent_logger.propagate
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                state = {"submit_deployed": False}
+                stdout_fail = io.StringIO()
+                stderr_fail = io.StringIO()
+
+                def staged_request_with_meta(
+                    _self: CloudSyncClient,
+                    url: str,
+                    _method: str,
+                    headers: dict[str, str],
+                    body: dict | None = None,
+                    *,
+                    operation: str = "http_request",
+                ) -> tuple[int, dict, dict[str, str]]:
+                    endpoint = url.rsplit("/", 1)[-1]
+                    corr_id = headers.get("X-Correlation-Id", "agt_test")
+                    if endpoint == "agent-register-anonymous-device":
+                        return (
+                            201,
+                            {
+                                "device_id": "dev-retry-1",
+                                "device_name": "Retry PC",
+                                "device_token": "fxt_dev_retry_secret_777",
+                                "credential_version": 1,
+                                "claim_status": "unclaimed",
+                            },
+                            {"x-correlation-id": corr_id, "x-duration-ms": "21.0"},
+                        )
+                    if endpoint == "submit-telemetry":
+                        if not state["submit_deployed"]:
+                            return (
+                                404,
+                                {"code": "NOT_FOUND", "message": "Requested function was not found"},
+                                {
+                                    "sb-error-code": "NOT_FOUND",
+                                    "sb-request-id": "sb-req-sub-404",
+                                    "x-correlation-id": corr_id,
+                                    "x-duration-ms": "44.2",
+                                },
+                            )
+                        return (
+                            201,
+                            {
+                                "success": True,
+                                "data": {
+                                    "report_id": "rep-recovered-1",
+                                    "risk_level": "rendah",
+                                    "matched_rules": [],
+                                    "synced_at": "2026-12-11T10:15:00+00:00",
+                                },
+                            },
+                            {"x-correlation-id": corr_id, "x-duration-ms": "33.5"},
+                        )
+                    return (
+                        404,
+                        {"code": "NOT_FOUND", "message": "Requested function was not found"},
+                        {"sb-error-code": "NOT_FOUND", "x-correlation-id": corr_id, "x-duration-ms": "15.0"},
+                    )
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"HOME": tmp_dir, "USERPROFILE": tmp_dir, "LOCALAPPDATA": tmp_dir},
+                        clear=False,
+                    ),
+                    patch("agent.credentials._win_read_generic_credential", return_value=None),
+                    patch("agent.credentials._win_write_generic_credential", return_value=False),
+                    patch("agent.credentials._win_delete_generic_credential", return_value=False),
+                    patch.object(CloudSyncClient, "_request_with_meta", staged_request_with_meta),
+                    patch("agent.main.run_worker_loop", return_value=0),
+                    patch("sys.stdout", stdout_fail),
+                    patch("sys.stderr", stderr_fail),
+                ):
+                    code_fail = agent_main(["--no-pause", "--no-browser"])
+
+                self.assertEqual(code_fail, 0)
+                out_fail = stdout_fail.getvalue()
+                err_fail = stderr_fail.getvalue()
+                self.assertIn("[OK] Device authenticated.", out_fail)
+                self.assertIn("CloudEdgeFunctionError", err_fail)
+                self.assertIn("sb_req=sb-req-sub-404", err_fail)
+                self.assertIn("[FALLBACK]", out_fail)
+                self.assertIn("[OFFLINE-FALLBACK]", out_fail)
+
+                data_dir = (
+                    tmp_path / "FixItDiagnosticAgent"
+                    if os.name == "nt"
+                    else tmp_path / ".fixit-agent"
+                )
+                store = LocalDiagnosisStore(data_dir / "agent_sync.db")
+                creds = AgentCredentialStore(storage_path=data_dir / "credentials.json", use_windows_keyring=False)
+                self.assertEqual(store.get_sync_summary()["unsynced_total"], 1)
+
+                state["submit_deployed"] = True
+                retry_client = CloudSyncClient(
+                    store=store,
+                    credential_store=creds,
+                    supabase_publishable_key="sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                )
+                self.addCleanup(retry_client.close)
+                with patch.object(CloudSyncClient, "_request_with_meta", staged_request_with_meta):
+                    flush_res = retry_client.flush_pending(limit=10, force_retry_failed=True)
+                self.assertEqual(flush_res["synced"], 1)
+                self.assertEqual(store.get_sync_summary()["unsynced_total"], 0)
+
+                probe_404_out = io.StringIO()
+                with (
+                    patch(
+                        "agent.main.probe_cloud_connectivity",
+                        return_value={
+                            "supabase_url": "https://uzhgqasjjncnyqxypdvt.supabase.co",
+                            "dns_ok": True,
+                            "tls_ok": True,
+                            "overall_ready": False,
+                            "endpoints": {"submit-telemetry": {"http_status": 404, "deployed": False}},
+                        },
+                    ),
+                    patch("sys.stdout", probe_404_out),
+                ):
+                    code_probe_fail = agent_main(["--probe-cloud"])
+                self.assertEqual(code_probe_fail, 1)
+                self.assertIn('"overall_ready": false', probe_404_out.getvalue())
+
+                probe_ok_out = io.StringIO()
+                with (
+                    patch(
+                        "agent.main.probe_cloud_connectivity",
+                        return_value={
+                            "supabase_url": "https://uzhgqasjjncnyqxypdvt.supabase.co",
+                            "dns_ok": True,
+                            "tls_ok": True,
+                            "overall_ready": True,
+                            "endpoints": {"submit-telemetry": {"http_status": 204, "deployed": True}},
+                        },
+                    ),
+                    patch("sys.stdout", probe_ok_out),
+                ):
+                    code_probe_ok = agent_main(["--probe-cloud"])
+                self.assertEqual(code_probe_ok, 0)
+                self.assertIn('"overall_ready": true', probe_ok_out.getvalue())
+        finally:
+            for handler in list(agent_logger.handlers):
+                handler.close()
+                agent_logger.removeHandler(handler)
+            for handler in prev_handlers:
+                agent_logger.addHandler(handler)
+            agent_logger.setLevel(prev_level)
+            agent_logger.propagate = prev_propagate
+
+
 
 
 if __name__ == "__main__":

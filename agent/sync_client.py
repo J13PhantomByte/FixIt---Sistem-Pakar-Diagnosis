@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import socket
 import ssl
+import time
 from typing import Any, Callable
 import urllib.error
 from urllib.parse import urlparse
@@ -21,6 +23,7 @@ from agent.config import (
     DEFAULT_WEB_DASHBOARD_URL,
     is_safe_public_key,
     resolve_cloud_config,
+    validate_public_supabase_url,
     validate_publishable_key,
 )
 from agent.credentials import AgentCredentialStore
@@ -102,12 +105,18 @@ class CloudSyncError(RuntimeError):
         http_status: int | None = None,
         supabase_error_code: str | None = None,
         safe_response_body: str = "",
+        correlation_id: str | None = None,
+        duration_ms: float | None = None,
+        sb_request_id: str | None = None,
     ) -> None:
         self.operation = operation
         self.endpoint = endpoint
         self.stage = stage or self.default_stage
         self.http_status = http_status
         self.supabase_error_code = supabase_error_code
+        self.correlation_id = redact_secrets(correlation_id) if correlation_id else None
+        self.duration_ms = round(float(duration_ms), 1) if duration_ms is not None else None
+        self.sb_request_id = redact_secrets(sb_request_id) if sb_request_id else None
         self.safe_message = redact_secrets(message)
         self.safe_response_body = redact_secrets(safe_response_body)
         super().__init__(self.format_safe_summary())
@@ -123,6 +132,12 @@ class CloudSyncError(RuntimeError):
             parts.append(f"http={self.http_status}")
         if self.supabase_error_code:
             parts.append(f"code={self.supabase_error_code}")
+        if self.correlation_id:
+            parts.append(f"corr={self.correlation_id}")
+        if self.sb_request_id:
+            parts.append(f"sb_req={self.sb_request_id}")
+        if self.duration_ms is not None:
+            parts.append(f"duration_ms={self.duration_ms:.1f}")
         parts.append(f"detail={self.safe_message}")
         if self.safe_response_body and self.safe_response_body != "{}":
             parts.append(f"body={self.safe_response_body}")
@@ -353,6 +368,8 @@ def _classify_http_error(
     status_code: int,
     resp_body: dict[str, Any],
     resp_headers: dict[str, str],
+    correlation_id: str | None = None,
+    duration_ms: float | None = None,
 ) -> CloudSyncError:
     nested_err = resp_body.get("error") if isinstance(resp_body.get("error"), dict) else {}
     supabase_code_raw = (
@@ -365,6 +382,15 @@ def _classify_http_error(
         or ""
     )
     supabase_code = redact_secrets(str(supabase_code_raw).strip()) or None
+    sb_request_id = resp_headers.get("sb-request-id") or None
+    effective_corr = correlation_id or resp_headers.get("x-correlation-id") or None
+    effective_dur = duration_ms
+    if effective_dur is None and "x-duration-ms" in resp_headers:
+        try:
+            effective_dur = float(resp_headers["x-duration-ms"])
+        except (TypeError, ValueError):
+            effective_dur = None
+
     raw_detail = (
         nested_err.get("message")
         or resp_body.get("detail")
@@ -379,14 +405,21 @@ def _classify_http_error(
     msg_lower = safe_message.lower()
     body_stage = str(resp_body.get("stage") or "").strip().lower()
 
+    common_kwargs: dict[str, Any] = {
+        "operation": operation,
+        "endpoint": endpoint,
+        "http_status": status_code,
+        "supabase_error_code": supabase_code,
+        "safe_response_body": safe_body,
+        "correlation_id": effective_corr,
+        "duration_ms": effective_dur,
+        "sb_request_id": sb_request_id,
+    }
+
     if status_code == 409:
         return DeviceConflictError(
             safe_message or "Perangkat dengan UUID ini sudah terdaftar aktif.",
-            operation=operation,
-            endpoint=endpoint,
-            http_status=status_code,
-            supabase_error_code=supabase_code,
-            safe_response_body=safe_body,
+            **common_kwargs,
         )
 
     is_db_code = (
@@ -407,14 +440,7 @@ def _classify_http_error(
         )
     )
     if is_db_code or (status_code >= 500 and is_db_text):
-        return CloudDatabaseError(
-            safe_message,
-            operation=operation,
-            endpoint=endpoint,
-            http_status=status_code,
-            supabase_error_code=supabase_code,
-            safe_response_body=safe_body,
-        )
+        return CloudDatabaseError(safe_message, **common_kwargs)
 
     is_auth_code = code_upper in {
         "UNAUTHORIZED_MISSING_API_KEY",
@@ -427,14 +453,7 @@ def _classify_http_error(
             hint = f"{safe_message} (Periksa kecocokan publishable key dengan project Supabase)."
         elif code_upper == "UNAUTHORIZED_MISSING_API_KEY" or "no api key found" in msg_lower:
             hint = f"{safe_message} (Header apikey tidak ditemukan oleh gateway Supabase)."
-        return CloudAuthenticationError(
-            hint,
-            operation=operation,
-            endpoint=endpoint,
-            http_status=status_code,
-            supabase_error_code=supabase_code,
-            safe_response_body=safe_body,
-        )
+        return CloudAuthenticationError(hint, **common_kwargs)
 
     if (
         status_code == 404
@@ -447,33 +466,12 @@ def _classify_http_error(
             detail = (
                 f"{safe_message} (Edge Function '{endpoint}' belum ter-deploy pada project Supabase ini)"
             )
-        return CloudEdgeFunctionError(
-            detail,
-            operation=operation,
-            endpoint=endpoint,
-            http_status=status_code,
-            supabase_error_code=supabase_code,
-            safe_response_body=safe_body,
-        )
+        return CloudEdgeFunctionError(detail, **common_kwargs)
 
     if operation in {"register_anonymous_device", "pair_device"}:
-        return CloudRegistrationError(
-            safe_message,
-            operation=operation,
-            endpoint=endpoint,
-            http_status=status_code,
-            supabase_error_code=supabase_code,
-            safe_response_body=safe_body,
-        )
+        return CloudRegistrationError(safe_message, **common_kwargs)
 
-    return CloudEdgeFunctionError(
-        safe_message,
-        operation=operation,
-        endpoint=endpoint,
-        http_status=status_code,
-        supabase_error_code=supabase_code,
-        safe_response_body=safe_body,
-    )
+    return CloudEdgeFunctionError(safe_message, **common_kwargs)
 
 
 class CloudSyncClient:
@@ -546,20 +544,37 @@ class CloudSyncClient:
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
         effective_timeout = timeout or self.timeout_seconds
         endpoint = _endpoint_path(url)
+        req_headers = dict(headers)
+        correlation_id = req_headers.get("X-Correlation-Id") or f"agt_{uuid.uuid4().hex[:12]}"
+        req_headers["X-Correlation-Id"] = correlation_id
+        started_at = time.monotonic()
+
+        _logger.debug(
+            "HTTP request start | op=%s | method=%s | endpoint=%s | corr=%s | has_apikey=%s",
+            operation,
+            method,
+            endpoint,
+            correlation_id,
+            bool(req_headers.get("apikey")),
+        )
 
         if self._custom_transport is not None:
             try:
-                status_code, parsed = self._custom_transport(url, method, headers, body, effective_timeout)
+                status_code, parsed = self._custom_transport(url, method, req_headers, body, effective_timeout)
             except CloudSyncError:
                 raise
             except (TimeoutError, ConnectionError, OSError) as exc:
+                duration_ms = (time.monotonic() - started_at) * 1000.0
                 err = CloudNetworkError(
                     redact_secrets(str(exc)) or type(exc).__name__,
                     operation=operation,
                     endpoint=endpoint,
+                    correlation_id=correlation_id,
+                    duration_ms=duration_ms,
                 )
                 _logger.warning("Kegagalan koneksi cloud: %s", err.format_safe_summary())
                 raise err from exc
+            duration_ms = (time.monotonic() - started_at) * 1000.0
             if not isinstance(parsed, dict):
                 raise CloudResponseSchemaError(
                     "Format respons server harus berupa objek JSON.",
@@ -567,8 +582,23 @@ class CloudSyncClient:
                     endpoint=endpoint,
                     http_status=int(status_code),
                     safe_response_body=redact_response_body(parsed),
+                    correlation_id=correlation_id,
+                    duration_ms=duration_ms,
                 )
-            return int(status_code), parsed, {}
+            _logger.debug(
+                "HTTP response (custom transport) | op=%s | endpoint=%s | http=%s | corr=%s | duration_ms=%.1f | body=%s",
+                operation,
+                endpoint,
+                int(status_code),
+                correlation_id,
+                duration_ms,
+                redact_response_body(parsed),
+            )
+            return (
+                int(status_code),
+                parsed,
+                {"x-correlation-id": correlation_id, "x-duration-ms": f"{duration_ms:.1f}"},
+            )
 
         if not url.startswith("https://"):
             raise CloudConfigurationError(
@@ -581,29 +611,46 @@ class CloudSyncClient:
                 resp = self._httpx_client.request(
                     method=method,
                     url=url,
-                    headers=headers,
+                    headers=req_headers,
                     json=body,
                     timeout=effective_timeout,
                 )
             except httpx.TimeoutException as exc:
+                duration_ms = (time.monotonic() - started_at) * 1000.0
                 err = CloudNetworkError(
                     f"Timeout koneksi ke cloud ({type(exc).__name__}).",
                     operation=operation,
                     endpoint=endpoint,
+                    correlation_id=correlation_id,
+                    duration_ms=duration_ms,
                 )
                 _logger.warning("Kegagalan timeout cloud: %s", err.format_safe_summary())
                 raise err from exc
             except httpx.RequestError as exc:
+                duration_ms = (time.monotonic() - started_at) * 1000.0
                 err = CloudNetworkError(
                     f"Koneksi jaringan gagal ({type(exc).__name__}: {redact_secrets(str(exc))}).",
                     operation=operation,
                     endpoint=endpoint,
+                    correlation_id=correlation_id,
+                    duration_ms=duration_ms,
                 )
                 _logger.warning("Kegagalan jaringan cloud: %s", err.format_safe_summary())
                 raise err from exc
 
+            duration_ms = (time.monotonic() - started_at) * 1000.0
             safe_headers = _extract_safe_headers(resp.headers)
+            safe_headers["x-correlation-id"] = correlation_id
+            safe_headers["x-duration-ms"] = f"{duration_ms:.1f}"
             if not resp.content:
+                _logger.debug(
+                    "HTTP response | op=%s | endpoint=%s | http=%s | corr=%s | duration_ms=%.1f | body={}",
+                    operation,
+                    endpoint,
+                    int(resp.status_code),
+                    correlation_id,
+                    duration_ms,
+                )
                 return int(resp.status_code), {}, safe_headers
             try:
                 parsed = resp.json()
@@ -615,6 +662,9 @@ class CloudSyncClient:
                         endpoint=endpoint,
                         http_status=int(resp.status_code),
                         safe_response_body=redact_secrets(resp.text[:240]),
+                        correlation_id=correlation_id,
+                        duration_ms=duration_ms,
+                        sb_request_id=safe_headers.get("sb-request-id"),
                     ) from exc
                 parsed = {"detail": resp.text or f"HTTP {resp.status_code}"}
             if not isinstance(parsed, dict):
@@ -625,20 +675,51 @@ class CloudSyncClient:
                         endpoint=endpoint,
                         http_status=int(resp.status_code),
                         safe_response_body=redact_response_body(parsed),
+                        correlation_id=correlation_id,
+                        duration_ms=duration_ms,
+                        sb_request_id=safe_headers.get("sb-request-id"),
                     )
                 parsed = {"data": parsed}
+            _logger.debug(
+                "HTTP response | op=%s | endpoint=%s | http=%s | corr=%s | sb_req=%s | duration_ms=%.1f | body=%s",
+                operation,
+                endpoint,
+                int(resp.status_code),
+                correlation_id,
+                safe_headers.get("sb-request-id", "-"),
+                duration_ms,
+                redact_response_body(parsed),
+            )
             return int(resp.status_code), parsed, safe_headers
 
         try:
-            return _stdlib_https_transport_with_meta(url, method, headers, body, effective_timeout)
+            status_code, parsed, safe_headers = _stdlib_https_transport_with_meta(
+                url, method, req_headers, body, effective_timeout
+            )
+            duration_ms = (time.monotonic() - started_at) * 1000.0
+            safe_headers["x-correlation-id"] = correlation_id
+            safe_headers["x-duration-ms"] = f"{duration_ms:.1f}"
+            _logger.debug(
+                "HTTP response (stdlib) | op=%s | endpoint=%s | http=%s | corr=%s | duration_ms=%.1f | body=%s",
+                operation,
+                endpoint,
+                status_code,
+                correlation_id,
+                duration_ms,
+                redact_response_body(parsed),
+            )
+            return status_code, parsed, safe_headers
         except CloudSyncError:
             raise
         except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError, OSError) as exc:
+            duration_ms = (time.monotonic() - started_at) * 1000.0
             reason = getattr(exc, "reason", exc)
             err = CloudNetworkError(
                 f"Koneksi jaringan gagal ({type(exc).__name__}: {redact_secrets(str(reason))}).",
                 operation=operation,
                 endpoint=endpoint,
+                correlation_id=correlation_id,
+                duration_ms=duration_ms,
             )
             _logger.warning("Kegagalan jaringan stdlib: %s", err.format_safe_summary())
             raise err from exc
@@ -713,9 +794,11 @@ class CloudSyncClient:
             "processor_name": device_info.get("processor_name") or "",
             "agent_version": AGENT_VERSION,
         }
+        correlation_id = f"agt_{uuid.uuid4().hex[:12]}"
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "X-Correlation-Id": correlation_id,
             **self._publishable_headers(operation=operation, required=True),
         }
 
@@ -734,6 +817,7 @@ class CloudSyncClient:
                 status_code=status_code,
                 resp_body=resp_body,
                 resp_headers=resp_headers,
+                correlation_id=correlation_id,
             )
             _logger.warning("Pairing perangkat gagal: %s", err.format_safe_summary())
             raise err
@@ -804,9 +888,11 @@ class CloudSyncClient:
         if telemetry_snapshot is not None:
             payload["telemetry_snapshot"] = telemetry_snapshot
 
+        correlation_id = f"agt_{uuid.uuid4().hex[:12]}"
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "X-Correlation-Id": correlation_id,
             **self._publishable_headers(operation=operation, required=True),
         }
 
@@ -825,6 +911,7 @@ class CloudSyncClient:
                 status_code=status_code,
                 resp_body=resp_body,
                 resp_headers=resp_headers,
+                correlation_id=correlation_id,
             )
             _logger.warning("Registrasi perangkat gagal: %s", err.format_safe_summary())
             raise err
@@ -904,10 +991,11 @@ class CloudSyncClient:
                 "agent_version": AGENT_VERSION,
             },
         }
+        correlation_id = f"agt_{uuid.uuid4().hex[:12]}"
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "X-Correlation-Id": f"agt_{uuid.uuid4().hex[:12]}",
+            "X-Correlation-Id": correlation_id,
             **self._publishable_headers(operation=operation, required=True),
         }
         url = f"{edge_base}/claim-device"
@@ -925,6 +1013,7 @@ class CloudSyncClient:
                 status_code=status_code,
                 resp_body=resp_body,
                 resp_headers=resp_headers,
+                correlation_id=correlation_id,
             )
             _logger.warning("Klaim token dari website gagal: %s", err.format_safe_summary())
             raise err
@@ -1334,6 +1423,7 @@ class CloudSyncClient:
                 status_code=status_code,
                 resp_body=body,
                 resp_headers=resp_headers,
+                correlation_id=headers.get("X-Correlation-Id"),
             )
             _logger.warning("Pengiriman telemetry ke cloud gagal: %s", err.format_safe_summary())
             raise err
@@ -1346,6 +1436,7 @@ class CloudSyncClient:
                 endpoint=_endpoint_path(url),
                 http_status=status_code,
                 safe_response_body=redact_response_body(body),
+                correlation_id=headers.get("X-Correlation-Id"),
             )
         return data
 
@@ -1444,6 +1535,7 @@ class CloudSyncClient:
             status_code=status_code,
             resp_body=body,
             resp_headers=resp_headers,
+            correlation_id=headers.get("X-Correlation-Id"),
         )
         err_msg = format_cloud_exception(err_obj)
         _logger.warning("Server menolak hasil diagnosis: %s", err_msg)
@@ -1485,3 +1577,135 @@ class CloudSyncClient:
             "cloud_paired": True,
             "summary": self.store.get_sync_summary(),
         }
+
+
+def probe_cloud_connectivity(
+    cloud_api_url: str | None = None,
+    supabase_publishable_key: str | None = None,
+    timeout_seconds: float = 6.0,
+) -> dict[str, Any]:
+    """Memeriksa konektivitas DNS, TLS, dan ketersediaan Edge Functions secara read-only tanpa mutasi DB."""
+    cfg = resolve_cloud_config(cloud_api_url)
+    raw_url = str(cloud_api_url or cfg.get("supabase_url") or "").strip()
+    raw_key = str(
+        supabase_publishable_key
+        if supabase_publishable_key is not None
+        else cfg.get("supabase_publishable_key") or ""
+    ).strip()
+
+    result: dict[str, Any] = {
+        "supabase_url": raw_url,
+        "config_valid": False,
+        "dns_ok": False,
+        "resolved_ips": [],
+        "tls_ok": False,
+        "tls_version": None,
+        "endpoints": {},
+        "overall_ready": False,
+        "diagnosis_hint": "",
+    }
+
+    try:
+        clean_url = validate_public_supabase_url(raw_url)
+        valid_key = validate_publishable_key(raw_key)
+        edge_base = normalize_edge_functions_base_url(clean_url)
+        result["config_valid"] = True
+    except ValueError as exc:
+        result["diagnosis_hint"] = redact_secrets(str(exc))
+        return result
+
+    host = urlparse(clean_url).hostname or ""
+    try:
+        addrs = sorted({info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)})
+        result["dns_ok"] = bool(addrs)
+        result["resolved_ips"] = addrs[:6]
+    except OSError as exc:
+        result["diagnosis_hint"] = f"DNS lookup gagal untuk '{host}': {redact_secrets(str(exc))}"
+        return result
+
+    try:
+        ssl_ctx = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=timeout_seconds) as sock:
+            with ssl_ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                result["tls_ok"] = True
+                result["tls_version"] = ssock.version()
+    except (OSError, ssl.SSLError) as exc:
+        result["diagnosis_hint"] = f"Negosiasi TLS gagal ke '{host}:443': {redact_secrets(str(exc))}"
+        return result
+
+    required_functions = (
+        "agent-register-anonymous-device",
+        "submit-telemetry",
+        "create-scan",
+        "claim-device",
+        "get-scan-status",
+    )
+    all_deployed = True
+    for fn_name in required_functions:
+        corr_id = f"prb_{uuid.uuid4().hex[:12]}"
+        url = f"{edge_base}/{fn_name}"
+        t0 = time.monotonic()
+        req = urllib.request.Request(
+            url=url,
+            method="OPTIONS",
+            headers={
+                "apikey": valid_key,
+                "Origin": cfg.get("web_dashboard_url") or DEFAULT_WEB_DASHBOARD_URL,
+                "Access-Control-Request-Method": "POST",
+                "X-Correlation-Id": corr_id,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+                dur_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                safe_hdrs = _extract_safe_headers(resp.headers)
+                result["endpoints"][fn_name] = {
+                    "http_status": int(resp.status),
+                    "deployed": int(resp.status) != 404,
+                    "duration_ms": dur_ms,
+                    "correlation_id": corr_id,
+                    "sb_error_code": safe_hdrs.get("sb-error-code"),
+                    "sb_request_id": safe_hdrs.get("sb-request-id"),
+                }
+        except urllib.error.HTTPError as exc:
+            dur_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            safe_hdrs = _extract_safe_headers(exc.headers)
+            try:
+                parsed_err = json.loads(raw_err)
+            except json.JSONDecodeError:
+                parsed_err = {"detail": raw_err}
+            deployed = int(exc.code) != 404
+            if not deployed:
+                all_deployed = False
+            result["endpoints"][fn_name] = {
+                "http_status": int(exc.code),
+                "deployed": deployed,
+                "duration_ms": dur_ms,
+                "correlation_id": corr_id,
+                "sb_error_code": safe_hdrs.get("sb-error-code")
+                or (parsed_err.get("code") if isinstance(parsed_err, dict) else None),
+                "sb_request_id": safe_hdrs.get("sb-request-id"),
+                "body": redact_response_body(parsed_err, max_len=200),
+            }
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError, OSError) as exc:
+            dur_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            all_deployed = False
+            result["endpoints"][fn_name] = {
+                "http_status": None,
+                "deployed": False,
+                "duration_ms": dur_ms,
+                "correlation_id": corr_id,
+                "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
+            }
+
+    result["overall_ready"] = bool(result["dns_ok"] and result["tls_ok"] and all_deployed)
+    missing = [name for name, info in result["endpoints"].items() if not info.get("deployed")]
+    if missing:
+        result["diagnosis_hint"] = (
+            "Koneksi DNS & TLS ke Supabase berhasil, namun Edge Function berikut mengembalikan 404 NOT_FOUND "
+            f"(belum ter-deploy): {', '.join(missing)}."
+        )
+    else:
+        result["diagnosis_hint"] = "Seluruh Edge Function Option A terdeteksi aktif."
+    return result

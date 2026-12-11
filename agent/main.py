@@ -14,6 +14,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 import uuid
@@ -40,6 +41,7 @@ from agent.sync_client import (  # noqa: E402
     DeviceConflictError,
     compute_poll_backoff,
     format_cloud_exception,
+    probe_cloud_connectivity,
     redact_secrets,
     validate_cloud_base_url,
 )
@@ -73,11 +75,24 @@ def _close_logger_handlers(logger: logging.Logger) -> None:
         logger.removeHandler(handler)
 
 
-def _setup_logger() -> logging.Logger:
+class _RedactingStreamHandler(logging.StreamHandler):
+    """Stream handler yang menyensor token/kredensial sebelum menulis pesan debug ke stderr."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = redact_secrets(self.format(record))
+            stream = self.stream or sys.stderr
+            stream.write(msg + self.terminator)
+            self.flush()
+        except Exception:
+            self.handleError(record)
+
+
+def _setup_logger(debug: bool = False) -> logging.Logger:
     """Konfigurasi logger file aman tanpa pernah mencatat kode pairing, claim token, atau token perangkat."""
     logger = logging.getLogger("fixit.agent")
     _close_logger_handlers(logger)
-    logger.setLevel(logging.INFO)
+    logger.setLevel(logging.DEBUG if debug else logging.INFO)
     logger.propagate = False
     try:
         log_path = _get_log_file_path()
@@ -92,7 +107,23 @@ def _setup_logger() -> logging.Logger:
         logger.addHandler(handler)
     except OSError:
         logger.addHandler(logging.NullHandler())
+
+    if debug:
+        stderr_handler = _RedactingStreamHandler(sys.stderr)
+        stderr_handler.setLevel(logging.DEBUG)
+        stderr_handler.setFormatter(logging.Formatter("[DEBUG] %(name)s: %(message)s"))
+        logger.addHandler(stderr_handler)
     return logger
+
+
+def _log_debug_traceback(logger: logging.Logger, exc: BaseException, debug: bool) -> None:
+    """Mencatat stack trace tersensor pada mode --debug tanpa membocorkan kredensial."""
+    if not debug:
+        return
+    raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    safe_tb = redact_secrets(raw_tb).strip()
+    if safe_tb:
+        logger.debug("Sanitized exception traceback:\n%s", safe_tb)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -109,6 +140,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--check-config",
         action="store_true",
         help="Tampilkan ringkasan konfigurasi publik Supabase tertanam (tanpa kredensial) lalu keluar.",
+    )
+    parser.add_argument(
+        "--probe-cloud",
+        action="store_true",
+        help="Uji DNS, TLS, dan ketersediaan Edge Functions Supabase secara read-only lalu keluar.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Aktifkan log diagnostik HTTP, correlation_id, duration_ms, dan stack trace tersensor.",
     )
     parser.add_argument(
         "--pair-cloud",
@@ -297,26 +338,42 @@ def _open_dashboard_with_claim(
         return False
 
 
+def _run_offline_local_fallback(
+    telemetry_dict: dict[str, Any],
+    device_id: str | None,
+    logger: logging.Logger,
+) -> dict[str, Any]:
+    """Menjalankan Forward Chaining Python lokal secara eksplisit hanya sebagai fallback saat offline/404."""
+    print(
+        "[FALLBACK] Edge Engine cloud belum tersedia. Menjalankan Forward Chaining lokal sementara...",
+        flush=True,
+    )
+    diagnosis = run_local_diagnosis(
+        telemetry=telemetry_dict,
+        device_id=device_id,
+        consent_granted=True,
+    )
+    matched_count = len(diagnosis.get("matched_rules") or [])
+    top_title = diagnosis.get("top_conclusion") or "Sistem dalam batas normal / tidak ada aturan cocok"
+    print(
+        f"[OFFLINE-FALLBACK] Hasil sementara lokal -> {matched_count} aturan cocok ({top_title}).",
+        flush=True,
+    )
+    logger.info("Fallback lokal sementara selesai (%d rules matched).", matched_count)
+    return diagnosis
+
+
 def _run_initial_auto_diagnosis(
     collector: HardwareCollector,
     local_store: LocalDiagnosisStore,
     device_id: str | None,
     logger: logging.Logger,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Menjalankan scan hardware & Forward Chaining otomatis saat Agent dijalankan."""
+    """Menjalankan scan hardware & Forward Chaining lokal eksplisit (helper kompatibilitas offline)."""
     print("[SCAN] Starting automatic hardware diagnosis...", flush=True)
     snapshot_dict = collector.collect(force_refresh=True).to_dict()
-    print("[ENGINE] Running Forward Chaining...", flush=True)
-    diagnosis = run_local_diagnosis(
-        telemetry=snapshot_dict,
-        device_id=device_id,
-        consent_granted=True,
-    )
+    diagnosis = _run_offline_local_fallback(snapshot_dict, device_id, logger)
     local_store.save_diagnosis(diagnosis)
-    matched_count = len(diagnosis.get("matched_rules") or [])
-    top_title = diagnosis.get("top_conclusion") or "Sistem dalam batas normal / tidak ada aturan cocok"
-    print(f"[OK] Diagnosis lokal selesai -> {matched_count} aturan cocok ({top_title})", flush=True)
-    logger.info("Diagnosis lokal awal selesai (%d rules matched).", matched_count)
     return snapshot_dict, diagnosis
 
 
@@ -718,8 +775,8 @@ def main(argv: list[str] | None = None) -> int:
     sync_client: CloudSyncClient | None = None
 
     try:
-        logger = _setup_logger()
         args = parse_args(argv)
+        logger = _setup_logger(debug=bool(args.debug))
 
         collector = HardwareCollector(min_interval_seconds=1.5)
         local_store = LocalDiagnosisStore()
@@ -772,6 +829,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0 if (url_ok and key_ok) else 1
 
+        if args.probe_cloud:
+            probe = probe_cloud_connectivity(args.cloud_url)
+            print(json.dumps(probe, indent=2, ensure_ascii=False))
+            return 0 if probe.get("overall_ready") else 1
+
         if args.pair_cloud:
             try:
                 cfg = resolve_cloud_config(args.cloud_url)
@@ -787,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             except Exception as exc:
                 safe_diag = format_cloud_exception(exc)
+                _log_debug_traceback(logger, exc, bool(args.debug))
                 print(f"[ERR] Pairing cloud gagal: {safe_diag}", file=sys.stderr)
                 logger.error("Pairing cloud gagal: %s", safe_diag)
                 _pause_if_frozen_error(args.no_pause)
@@ -851,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except Exception as exc:
                 safe_diag = format_cloud_exception(exc)
+                _log_debug_traceback(logger, exc, bool(args.debug))
                 print(f"[ERR] Klaim perangkat via token website gagal: {safe_diag}", file=sys.stderr)
                 logger.error("Klaim token website gagal: %s", safe_diag)
                 _pause_if_frozen_error(args.no_pause)
@@ -909,6 +973,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except Exception as exc:
                     safe_diag = format_cloud_exception(exc)
+                    _log_debug_traceback(logger, exc, bool(args.debug))
                     local_store.save_diagnosis(telemetry_record)
                     local_store.mark_failed(diag_id, safe_diag)
                     queued_offline = True
@@ -1041,12 +1106,11 @@ def main(argv: list[str] | None = None) -> int:
 
         initial_telemetry: dict[str, Any] | None = None
         if not args.skip_initial_scan:
-            initial_telemetry, _ = _run_initial_auto_diagnosis(
-                collector=collector,
-                local_store=local_store,
-                device_id=creds.get("device_id") if creds else None,
-                logger=logger,
+            print(
+                "[SCAN] Collecting hardware telemetry (CPU, RAM, Disk, Battery, Network, Thermal)...",
+                flush=True,
             )
+            initial_telemetry = collector.collect(force_refresh=True).to_dict()
 
         browser_disabled = bool(args.no_browser or args.no_pause)
         pending_cloud_url: str | None = None
@@ -1071,29 +1135,93 @@ def main(argv: list[str] | None = None) -> int:
                 if local_store.get_sync_summary().get("unsynced_total", 0) > 0:
                     sync_report = sync_client.flush_pending(limit=10, force_retry_failed=False)
                     if sync_report.get("synced", 0) > 0:
-                        print(f"[SYNC] {sync_report['synced']} hasil diagnosis awal tersinkronisasi.", flush=True)
+                        print(f"[SYNC] {sync_report['synced']} riwayat antrean SQLite tersinkronisasi.", flush=True)
 
                 if reg.get("claim_token") and not browser_disabled:
                     _open_dashboard_with_claim(web_url, str(reg["claim_token"]), logger, disabled=False)
             except DeviceConflictError as exc:
+                _log_debug_traceback(logger, exc, bool(args.debug))
                 print(f"[ERR] {exc}", file=sys.stderr, flush=True)
                 _pause_if_frozen_error(args.no_pause)
                 return 1
             except Exception as exc:
                 pending_cloud_url = cloud_url
                 safe_diag = format_cloud_exception(exc)
+                _log_debug_traceback(logger, exc, bool(args.debug))
                 print(
                     f"[WARN] Belum dapat terhubung ke cloud ({safe_diag}). "
-                    "Diagnosis lokal tersimpan aman di SQLite dan registrasi akan dicoba ulang otomatis.",
+                    "Telemetry tersimpan aman di SQLite dan registrasi akan dicoba ulang otomatis.",
                     file=sys.stderr,
                     flush=True,
                 )
                 logger.warning("Registrasi cloud awal ditunda: %s", safe_diag)
+                if initial_telemetry is not None:
+                    telemetry_record = _build_telemetry_queue_record(
+                        telemetry=initial_telemetry,
+                        device_id=None,
+                        scan_session_id=None,
+                        user_symptoms=None,
+                        category_id=None,
+                    )
+                    local_store.save_diagnosis(telemetry_record)
+                    _run_offline_local_fallback(initial_telemetry, None, logger)
         else:
             if local_store.get_sync_summary().get("unsynced_total", 0) > 0:
                 sync_report = sync_client.flush_pending(limit=10, force_retry_failed=False)
                 if sync_report.get("synced", 0) > 0:
-                    print(f"[SYNC] {sync_report['synced']} hasil diagnosis lokal tersinkronisasi.", flush=True)
+                    print(f"[SYNC] {sync_report['synced']} riwayat antrean SQLite tersinkronisasi.", flush=True)
+
+        if creds and initial_telemetry is not None:
+            telemetry_record = _build_telemetry_queue_record(
+                telemetry=initial_telemetry,
+                device_id=creds.get("device_id"),
+                scan_session_id=None,
+                user_symptoms=None,
+                category_id=None,
+            )
+            diag_id = telemetry_record["diagnosis_id"]
+            idem_key = telemetry_record["idempotency_key"]
+            print(
+                "[SYNC] Uploading telemetry to FixIt Cloud Edge Engine (TypeScript Forward Chaining)...",
+                flush=True,
+            )
+            try:
+                telemetry_res = sync_client.submit_telemetry(
+                    initial_telemetry,
+                    idempotency_key=idem_key,
+                    diagnosis_id=diag_id,
+                    consent_granted=True,
+                )
+                local_store.save_diagnosis(telemetry_record)
+                local_store.mark_synced(diag_id, server_synced_at=telemetry_res.get("synced_at"))
+                matched_rules = (
+                    telemetry_res.get("matched_rules")
+                    if isinstance(telemetry_res.get("matched_rules"), list)
+                    else []
+                )
+                risk_level = telemetry_res.get("risk_level") or "unknown"
+                print(
+                    f"[OK] Cloud diagnosis completed (Edge TypeScript) -> {len(matched_rules)} rule(s) matched (risk: {risk_level}).",
+                    flush=True,
+                )
+                logger.info(
+                    "Diagnosis cloud awal selesai via Edge Engine (%d rules, risk=%s).",
+                    len(matched_rules),
+                    risk_level,
+                )
+            except Exception as exc:
+                safe_diag = format_cloud_exception(exc)
+                _log_debug_traceback(logger, exc, bool(args.debug))
+                local_store.save_diagnosis(telemetry_record)
+                local_store.mark_failed(diag_id, safe_diag)
+                print(
+                    f"[WARN] Gagal mengirim telemetry ke Edge Engine ({safe_diag}). "
+                    "Telemetry disimpan aman di antrean SQLite.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                logger.warning("Upload telemetry awal ditunda: %s", safe_diag)
+                _run_offline_local_fallback(initial_telemetry, creds.get("device_id"), logger)
 
         stop_event = threading.Event()
 
