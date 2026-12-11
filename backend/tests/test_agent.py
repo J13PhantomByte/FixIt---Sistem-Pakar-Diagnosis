@@ -238,7 +238,14 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 os.environ["USERPROFILE"] = tmp_dir
                 os.environ["LOCALAPPDATA"] = tmp_dir
                 try:
-                    env_code = agent_main(["--no-pause"])
+                    from unittest.mock import patch
+
+                    with (
+                        patch("agent.config.load_embedded_public_config", return_value={}),
+                        patch("agent.config.load_bundled_build_config", return_value={}),
+                        patch("agent.config.load_dev_dotenv_config", return_value={}),
+                    ):
+                        env_code = agent_main(["--no-pause"])
                     self.assertEqual(env_code, 1)
                     self.assertEqual(agent_logger.handlers, [])
                     expected_log = (
@@ -609,6 +616,304 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 self.assertEqual(conflict_code, 1)
             finally:
                 conflict_client.close()
+
+    def test_11_embedded_and_packaged_supabase_configuration_loading_and_priority(self) -> None:
+        import io
+        import os
+        from unittest.mock import patch
+
+        from agent.config import resolve_cloud_config
+        from agent.embedded_config import EMBEDDED_PUBLIC_CLOUD_CONFIG
+        from agent.prepare_build_config import generate_build_config
+
+        # 1. Default embedded public configuration loads without .env or environment variables
+        clean_env = {
+            k: os.environ.get(k)
+            for k in (
+                "FIXIT_SUPABASE_URL",
+                "FIXIT_SUPABASE_PUBLISHABLE_KEY",
+                "FIXIT_SUPABASE_ANON_KEY",
+                "VITE_SUPABASE_URL",
+                "VITE_SUPABASE_PUBLISHABLE_KEY",
+                "VITE_SUPABASE_ANON_KEY",
+                "FIXIT_WEB_URL",
+            )
+        }
+        for k in clean_env:
+            os.environ.pop(k, None)
+
+        try:
+            with patch("agent.config.load_bundled_build_config", return_value={}):
+                cfg = resolve_cloud_config()
+            self.assertEqual(cfg["supabase_url"], "https://uzhgqasjjncnyqxypdvt.supabase.co")
+            self.assertEqual(
+                cfg["supabase_publishable_key"],
+                "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+            )
+            self.assertEqual(cfg["web_dashboard_url"], "https://fixit-ten-orcin.vercel.app")
+            self.assertEqual(cfg["config_source"], "embedded_build_config")
+            self.assertNotIn("service_role", json.dumps(EMBEDDED_PUBLIC_CLOUD_CONFIG).lower())
+
+            # 2. Priority check: Embedded build-time config beats dev dotenv & env vars
+            os.environ["FIXIT_SUPABASE_URL"] = "https://env-dev.supabase.co"
+            with (
+                patch("agent.config.load_bundled_build_config", return_value={"supabase_url": "https://bundled.supabase.co", "supabase_publishable_key": "sb_publishable_bundled"}),
+                patch("agent.config.load_dev_dotenv_config", return_value={"supabase_url": "https://dotenv.supabase.co"}),
+            ):
+                bundled_cfg = resolve_cloud_config()
+                self.assertEqual(bundled_cfg["supabase_url"], "https://bundled.supabase.co")
+                self.assertEqual(bundled_cfg["config_source"], "bundled_build_config")
+
+            with (
+                patch("agent.config.load_bundled_build_config", return_value={}),
+                patch("agent.config.load_embedded_public_config", return_value={}),
+                patch("agent.config.load_dev_dotenv_config", return_value={"supabase_url": "https://dotenv.supabase.co", "supabase_publishable_key": "sb_publishable_dotenv"}),
+            ):
+                dotenv_cfg = resolve_cloud_config()
+                self.assertEqual(dotenv_cfg["supabase_url"], "https://dotenv.supabase.co")
+                self.assertEqual(dotenv_cfg["config_source"], "dev_dotenv")
+
+            with (
+                patch("agent.config.load_bundled_build_config", return_value={}),
+                patch("agent.config.load_embedded_public_config", return_value={}),
+                patch("agent.config.load_dev_dotenv_config", return_value={}),
+            ):
+                env_cfg = resolve_cloud_config()
+                self.assertEqual(env_cfg["supabase_url"], "https://env-dev.supabase.co")
+                self.assertEqual(env_cfg["config_source"], "dev_env")
+
+            # 3. Missing configuration during development returns missing & exits 1 on --check-config
+            os.environ.pop("FIXIT_SUPABASE_URL", None)
+            with (
+                patch("agent.config.load_bundled_build_config", return_value={}),
+                patch("agent.config.load_embedded_public_config", return_value={}),
+                patch("agent.config.load_dev_dotenv_config", return_value={}),
+            ):
+                missing_cfg = resolve_cloud_config()
+                self.assertEqual(missing_cfg["supabase_url"], "")
+                self.assertEqual(missing_cfg["config_source"], "missing")
+                self.assertEqual(agent_main(["--check-config"]), 1)
+
+            # 4. Packaged EXE simulation (sys.frozen=True, sys._MEIPASS with agent/build_config.json, NO .env, hostile env vars ignored)
+            with tempfile.TemporaryDirectory() as meipass_dir:
+                bundled_path = Path(meipass_dir) / "agent" / "build_config.json"
+                generated = generate_build_config(bundled_path)
+                self.assertEqual(generated["supabase_url"], "https://uzhgqasjjncnyqxypdvt.supabase.co")
+                raw_generated = bundled_path.read_text(encoding="utf-8")
+                self.assertNotIn("service_role", raw_generated.lower())
+                self.assertNotIn("sb_secret_", raw_generated.lower())
+
+                os.environ["FIXIT_SUPABASE_URL"] = "http://evil-override.local"
+                os.environ["FIXIT_SUPABASE_PUBLISHABLE_KEY"] = "service_role_should_be_ignored"
+
+                stdout_buf = io.StringIO()
+                with (
+                    patch.object(sys, "frozen", True, create=True),
+                    patch.object(sys, "_MEIPASS", meipass_dir, create=True),
+                    patch("sys.stdout", stdout_buf),
+                ):
+                    frozen_cfg = resolve_cloud_config()
+                    self.assertEqual(frozen_cfg["supabase_url"], "https://uzhgqasjjncnyqxypdvt.supabase.co")
+                    self.assertEqual(
+                        frozen_cfg["supabase_publishable_key"],
+                        "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+                    )
+                    self.assertEqual(frozen_cfg["config_source"], "bundled_build_config")
+
+                    check_code = agent_main(["--check-config"])
+                    self.assertEqual(check_code, 0)
+
+                printed_check = json.loads(stdout_buf.getvalue())
+                self.assertTrue(printed_check["frozen"])
+                self.assertTrue(printed_check["cloud_url_valid"])
+                self.assertTrue(printed_check["has_publishable_key"])
+                self.assertEqual(printed_check["supabase_url"], "https://uzhgqasjjncnyqxypdvt.supabase.co")
+                # Secret/key string must not be printed by --check-config
+                self.assertNotIn("sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ", stdout_buf.getvalue())
+
+            # 5. Build generator fails early if required public config or safe key is missing/unsafe
+            with tempfile.TemporaryDirectory() as bad_dir:
+                os.environ["FIXIT_SUPABASE_URL"] = "http://insecure.supabase.co"
+                with self.assertRaises(ValueError):
+                    generate_build_config(Path(bad_dir) / "bad_url.json")
+
+                os.environ["FIXIT_SUPABASE_URL"] = "https://uzhgqasjjncnyqxypdvt.supabase.co"
+                os.environ["FIXIT_SUPABASE_PUBLISHABLE_KEY"] = "sb_secret_forbidden_key"
+                with self.assertRaises(ValueError):
+                    generate_build_config(Path(bad_dir) / "bad_key.json")
+        finally:
+            for k, val in clean_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+
+    def test_12_zero_config_exe_startup_and_offline_resilience_without_prompts(self) -> None:
+        import io
+        import os
+        from unittest.mock import patch
+
+        agent_logger = logging.getLogger("fixit.agent")
+        prev_handlers = list(agent_logger.handlers)
+        prev_level = agent_logger.level
+        prev_propagate = agent_logger.propagate
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                old_env = {
+                    k: os.environ.get(k)
+                    for k in (
+                        "HOME",
+                        "USERPROFILE",
+                        "LOCALAPPDATA",
+                        "FIXIT_SUPABASE_URL",
+                        "FIXIT_SUPABASE_PUBLISHABLE_KEY",
+                        "VITE_SUPABASE_URL",
+                        "VITE_SUPABASE_PUBLISHABLE_KEY",
+                    )
+                }
+                os.environ["HOME"] = tmp_dir
+                os.environ["USERPROFILE"] = tmp_dir
+                os.environ["LOCALAPPDATA"] = tmp_dir
+                for k in (
+                    "FIXIT_SUPABASE_URL",
+                    "FIXIT_SUPABASE_PUBLISHABLE_KEY",
+                    "VITE_SUPABASE_URL",
+                    "VITE_SUPABASE_PUBLISHABLE_KEY",
+                ):
+                    os.environ.pop(k, None)
+
+                try:
+                    # A. Fresh zero-config startup without CLI args, env vars, or stdin prompts
+                    stdout_a = io.StringIO()
+                    seen_cloud_urls: list[str] = []
+
+                    def fake_reg(
+                        _self: CloudSyncClient,
+                        device_uuid: str,
+                        device_info: dict,
+                        cloud_api_url: str | None = None,
+                        device_name: str | None = None,
+                        telemetry_snapshot: dict | None = None,
+                        issue_claim_token: bool = True,
+                    ) -> dict:
+                        seen_cloud_urls.append(str(cloud_api_url))
+                        _self.credential_store.save(
+                            {
+                                "device_id": "dev-prod-1",
+                                "device_uuid": device_uuid,
+                                "device_token": "fxt_dev_prod_token_999",
+                                "credential_version": 1,
+                                "cloud_api_url": f"{cloud_api_url}/functions/v1",
+                                "device_name": device_name or device_info.get("hostname") or "Windows PC",
+                                "claim_status": "unclaimed",
+                            }
+                        )
+                        return {
+                            "registered": True,
+                            "device_id": "dev-prod-1",
+                            "device_uuid": device_uuid,
+                            "device_name": "Windows PC",
+                            "claim_status": "unclaimed",
+                            "claim_token": "fxt_claim_prod_secret_888",
+                            "credential_backend": "restricted_local_file",
+                        }
+
+                    with (
+                        patch("builtins.input", side_effect=AssertionError("Agent must never prompt for input")),
+                        patch.object(CloudSyncClient, "register_anonymous_device", fake_reg),
+                        patch.object(
+                            CloudSyncClient,
+                            "flush_pending",
+                            return_value={"attempted": 1, "synced": 1, "failed": 0},
+                        ),
+                        patch("agent.main.webbrowser.open", return_value=True),
+                        patch("agent.main.run_worker_loop", return_value=0),
+                        patch("sys.stdout", stdout_a),
+                    ):
+                        exit_a = agent_main([])
+                    self.assertEqual(exit_a, 0)
+                    self.assertEqual(seen_cloud_urls, ["https://uzhgqasjjncnyqxypdvt.supabase.co"])
+                    out_a = stdout_a.getvalue()
+                    self.assertIn("[INIT] FixIt Diagnostic Agent", out_a)
+                    self.assertIn("[OK] Knowledge Base loaded", out_a)
+                    self.assertIn("[CONFIG] Supabase configuration loaded.", out_a)
+                    self.assertIn("[CLOUD] Connecting to FixIt Cloud...", out_a)
+                    self.assertIn("[OK] Cloud configuration validated.", out_a)
+                    self.assertIn("[SCAN] Starting automatic hardware diagnosis...", out_a)
+                    self.assertIn("[ENGINE] Running Forward Chaining...", out_a)
+                    self.assertIn("[DEVICE] Registering or authenticating device...", out_a)
+                    self.assertIn("[OK] Device authenticated.", out_a)
+                    self.assertNotIn("fxt_dev_prod_token_999", out_a)
+                    self.assertNotIn("fxt_claim_prod_secret_888", out_a)
+
+                    # B. Restart with existing credentials when Supabase is unreachable/offline:
+                    # Must run local diagnosis, save to SQLite queue, and NOT crash on offline heartbeat/poll.
+                    store_b = LocalDiagnosisStore(tmp_path / "offline_restart.db")
+                    creds_b = AgentCredentialStore(storage_path=tmp_path / "creds_b.json", use_windows_keyring=False)
+                    creds_b.save(
+                        {
+                            "device_id": "dev-prod-1",
+                            "device_token": "fxt_dev_prod_token_999",
+                            "cloud_api_url": "https://uzhgqasjjncnyqxypdvt.supabase.co/functions/v1",
+                            "device_name": "Windows PC",
+                        }
+                    )
+
+                    def always_offline_transport(
+                        _url: str,
+                        _method: str,
+                        _headers: dict[str, str],
+                        _body: dict | None,
+                        _timeout: float,
+                    ) -> tuple[int, dict]:
+                        raise ConnectionError("No internet")
+
+                    offline_client = CloudSyncClient(
+                        store=store_b,
+                        credential_store=creds_b,
+                        transport=always_offline_transport,
+                    )
+                    try:
+                        collector = HardwareCollector(min_interval_seconds=0.1)
+                        snap = self._sample_telemetry()
+                        diag = run_local_diagnosis(snap, device_id="dev-prod-1", consent_granted=True)
+                        store_b.save_diagnosis(diag)
+
+                        with patch("agent.main.compute_poll_backoff", return_value=0.01):
+                            exit_b = run_worker_loop(
+                                collector=collector,
+                                local_store=store_b,
+                                sync_client=offline_client,
+                                device_info=extract_safe_device_info(snap),
+                                poll_interval_seconds=2.0,
+                                heartbeat_interval_seconds=20.0,
+                                stop_event=threading.Event(),
+                                logger=logging.getLogger("test.offline.restart"),
+                                max_iterations=1,
+                                initial_telemetry=snap,
+                                no_browser=True,
+                            )
+                        self.assertEqual(exit_b, 0)
+                        self.assertGreaterEqual(store_b.get_sync_summary()["unsynced_total"], 1)
+                        self.assertIsNotNone(creds_b.load())
+                    finally:
+                        offline_client.close()
+                finally:
+                    for key, val in old_env.items():
+                        if val is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = val
+        finally:
+            for handler in list(agent_logger.handlers):
+                handler.close()
+                agent_logger.removeHandler(handler)
+            for handler in prev_handlers:
+                agent_logger.addHandler(handler)
+            agent_logger.setLevel(prev_level)
+            agent_logger.propagate = prev_propagate
 
 
 if __name__ == "__main__":

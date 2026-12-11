@@ -40,29 +40,46 @@ jobs:
         run: |
           python -m unittest backend/tests/test_diagnosis.py backend/tests/test_agent.py backend/tests/test_local_diagnosis_sync.py -v
 
-      - name: Generate public Zero-Config build_config.json (optional)
+      - name: Generate and validate public Zero-Config build_config.json
         shell: pwsh
         env:
           FIXIT_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
           FIXIT_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
           FIXIT_WEB_URL: ${{ vars.FIXIT_WEB_URL }}
         run: |
-          if ($env:FIXIT_SUPABASE_URL) {
-            python -c "import json, os; json.dump({'supabase_url': os.getenv('FIXIT_SUPABASE_URL',''), 'supabase_publishable_key': os.getenv('FIXIT_SUPABASE_PUBLISHABLE_KEY',''), 'web_dashboard_url': os.getenv('FIXIT_WEB_URL','https://fixit-ten-orcin.vercel.app')}, open('agent/build_config.json','w',encoding='utf-8'), indent=2)"
-          }
+          python agent/prepare_build_config.py
 
       - name: Build FixIt-Diagnostic-Agent.exe with PyInstaller
         run: |
           pyinstaller --clean --noconfirm agent/build_windows.spec --distpath agent/dist --workpath agent/build
 
-      - name: Verify portable executable exists and runs --self-check
+      - name: Verify standalone EXE works in clean directory without .env or env vars
         shell: pwsh
         run: |
-          $exePath = "agent/dist/FixIt-Diagnostic-Agent.exe"
-          if (-not (Test-Path $exePath)) {
-            throw "Executable tidak ditemukan: $exePath"
+          $exePath = Resolve-Path "agent/dist/FixIt-Diagnostic-Agent.exe"
+          $cleanDir = Join-Path $env:RUNNER_TEMP "fixit-clean-exe-test"
+          New-Item -ItemType Directory -Force -Path $cleanDir | Out-Null
+          $copiedExe = Join-Path $cleanDir "FixIt-Diagnostic-Agent.exe"
+          Copy-Item $exePath $copiedExe -Force
+
+          Remove-Item Env:FIXIT_SUPABASE_URL -ErrorAction SilentlyContinue
+          Remove-Item Env:FIXIT_SUPABASE_PUBLISHABLE_KEY -ErrorAction SilentlyContinue
+          Remove-Item Env:VITE_SUPABASE_URL -ErrorAction SilentlyContinue
+          Remove-Item Env:VITE_SUPABASE_PUBLISHABLE_KEY -ErrorAction SilentlyContinue
+
+          Push-Location $cleanDir
+          try {
+            $cfgOut = & $copiedExe --check-config | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "EXE --check-config gagal!" }
+            $cfgJson = $cfgOut | ConvertFrom-Json
+            if (-not $cfgJson.cloud_url_valid -or -not $cfgJson.has_publishable_key -or -not $cfgJson.frozen) {
+              throw "Konfigurasi publik tertanam pada EXE tidak valid: $cfgOut"
+            }
+            & $copiedExe --self-check
+            if ($LASTEXITCODE -ne 0) { throw "EXE --self-check gagal!" }
+          } finally {
+            Pop-Location
           }
-          & $exePath --self-check
 
       - name: Install Inno Setup and compile Windows installer
         shell: pwsh

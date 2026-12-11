@@ -35,6 +35,11 @@ jobs:
       - name: Run Python Expert System & Agent test suite
         run: python -m unittest backend/tests/test_diagnosis.py backend/tests/test_agent.py backend/tests/test_local_diagnosis_sync.py -v
 
+      - name: Validate public build-time configuration and CLI config check
+        run: |
+          python agent/prepare_build_config.py
+          python agent/main.py --check-config
+
   frontend-node-22:
     runs-on: ubuntu-latest
     steps:

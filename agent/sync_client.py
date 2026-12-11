@@ -439,12 +439,19 @@ class CloudSyncClient:
         if telemetry_snapshot is not None:
             payload["telemetry_snapshot"] = telemetry_snapshot
 
-        status_code, body = self._request(
-            f"{edge_base}/agent-heartbeat",
-            "POST",
-            self._device_headers(creds),
-            payload,
-        )
+        try:
+            status_code, body = self._request(
+                f"{edge_base}/agent-heartbeat",
+                "POST",
+                self._device_headers(creds),
+                payload,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "revoked": False,
+                "detail": redact_secrets(f"Koneksi cloud gagal: {type(exc).__name__}"),
+            }
         if status_code == 200:
             return {
                 "ok": True,
@@ -465,12 +472,20 @@ class CloudSyncClient:
             return {"ok": False, "job": None, "revoked": True, "detail": "Perangkat belum dipairing."}
 
         edge_base = normalize_edge_functions_base_url(creds["cloud_api_url"])
-        status_code, body = self._request(
-            f"{edge_base}/agent-poll-jobs",
-            "POST",
-            self._device_headers(creds),
-            {},
-        )
+        try:
+            status_code, body = self._request(
+                f"{edge_base}/agent-poll-jobs",
+                "POST",
+                self._device_headers(creds),
+                {},
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "job": None,
+                "revoked": False,
+                "detail": redact_secrets(f"Koneksi cloud gagal: {type(exc).__name__}"),
+            }
         if status_code == 200:
             return {
                 "ok": True,
@@ -501,13 +516,16 @@ class CloudSyncClient:
         if error_message:
             payload["error_message"] = redact_secrets(error_message)[:500]
 
-        status_code, _ = self._request(
-            f"{edge_base}/agent-update-job",
-            "POST",
-            self._device_headers(creds),
-            payload,
-        )
-        return status_code == 200
+        try:
+            status_code, _ = self._request(
+                f"{edge_base}/agent-update-job",
+                "POST",
+                self._device_headers(creds),
+                payload,
+            )
+            return status_code == 200
+        except Exception:
+            return False
 
     def disconnect_cloud(self, revoke: bool = False) -> dict[str, Any]:
         """Mengirim sinyal putus ke `agent-disconnect`.

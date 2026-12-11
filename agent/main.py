@@ -29,11 +29,11 @@ from agent.credentials import load_or_create_device_uuid  # noqa: E402
 from agent.diagnosis_engine import extract_safe_device_info, run_local_diagnosis  # noqa: E402
 from agent.local_store import LocalDiagnosisStore  # noqa: E402
 from agent.sync_client import (  # noqa: E402
-    DEFAULT_CLOUD_API_URL,
     CloudSyncClient,
     DeviceConflictError,
     compute_poll_backoff,
     redact_secrets,
+    validate_cloud_base_url,
 )
 from agent.version import (  # noqa: E402
     AGENT_NAME,
@@ -98,6 +98,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Jalankan satu kali pembacaan hardware read-only dan cetak hasil JSON lalu keluar.",
     )
     parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Tampilkan ringkasan konfigurasi publik Supabase tertanam (tanpa kredensial) lalu keluar.",
+    )
+    parser.add_argument(
         "--pair-cloud",
         type=str,
         default=None,
@@ -106,8 +111,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cloud-url",
         type=str,
-        default=DEFAULT_CLOUD_API_URL,
-        help="Override URL project Supabase (https://<PROJECT-REF>.supabase.co).",
+        default=None,
+        help="Override URL project Supabase untuk pengujian/pengembangan (https://<PROJECT-REF>.supabase.co).",
     )
     parser.add_argument(
         "--device-name",
@@ -226,17 +231,17 @@ def _collect_telemetry_dict(collector: HardwareCollector, force_refresh: bool = 
 
 
 def _print_startup_header(device_info: dict[str, Any], device_uuid: str | None = None) -> None:
+    os_name = device_info.get("os_name") or "Windows"
+    os_family = str(device_info.get("os_family") or "windows").capitalize()
+    uuid_suffix = f" | ID: {device_uuid[:8]}..." if device_uuid else ""
     print("=" * 72, flush=True)
     print(f"[INIT] {AGENT_NAME} v{AGENT_VERSION} starting (Zero-Config Mode)...", flush=True)
     print(
-        f"[OK] Loaded Knowledge Base v{KNOWLEDGE_BASE_VERSION} "
-        f"({len(RULES)} rules, {len(SYMPTOMS)} symptoms)",
+        f"[OK] Knowledge Base loaded (v{KNOWLEDGE_BASE_VERSION}, {len(RULES)} rules, {len(SYMPTOMS)} symptoms).",
         flush=True,
     )
-    uuid_suffix = f" | ID: {device_uuid[:8]}..." if device_uuid else ""
     print(
-        f"[DEVICE] Hostname: {device_info.get('hostname', 'unknown-host')} | "
-        f"OS: {device_info.get('os_name', 'Unknown')}{uuid_suffix}",
+        f"[DEVICE] {os_family} device detected (Hostname: {device_info.get('hostname', 'unknown-host')} | OS: {os_name}{uuid_suffix}).",
         flush=True,
     )
     print("=" * 72, flush=True)
@@ -274,9 +279,9 @@ def _run_initial_auto_diagnosis(
     logger: logging.Logger,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Menjalankan scan hardware & Forward Chaining otomatis saat Agent dijalankan."""
-    print("[SCAN] Memindai hardware perangkat (CPU, RAM, Disk, Battery, Network, Thermal)...", flush=True)
+    print("[SCAN] Starting automatic hardware diagnosis...", flush=True)
     snapshot_dict = collector.collect(force_refresh=True).to_dict()
-    print("[ENGINE] Menjalankan inferensi Forward Chaining lokal...", flush=True)
+    print("[ENGINE] Running Forward Chaining...", flush=True)
     diagnosis = run_local_diagnosis(
         telemetry=snapshot_dict,
         device_id=device_id,
@@ -433,7 +438,7 @@ def run_worker_loop(
         if not creds:
             return 0 if stop_event.is_set() else 1
 
-    print("[CLOUD] Authenticating with Supabase...", flush=True)
+    print("[DEVICE] Registering or authenticating device...", flush=True)
     hb = sync_client.send_heartbeat(device_info, telemetry_snapshot=initial_telemetry)
     if hb.get("revoked"):
         print(
@@ -445,6 +450,7 @@ def run_worker_loop(
         return 1
 
     if hb.get("ok"):
+        print("[OK] Device authenticated.", flush=True)
         poll_interval = max(2.0, min(10.0, float(hb.get("poll_interval_seconds") or poll_interval)))
         heartbeat_interval = max(
             15.0, min(30.0, float(hb.get("heartbeat_interval_seconds") or heartbeat_interval))
@@ -580,14 +586,40 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(snapshot.to_dict(), indent=2, ensure_ascii=False))
             return 0
 
+        if args.check_config:
+            cfg = resolve_cloud_config(args.cloud_url)
+            url_ok = False
+            try:
+                validate_cloud_base_url(cfg["supabase_url"])
+                url_ok = True
+            except ValueError:
+                url_ok = False
+            print(
+                json.dumps(
+                    {
+                        "agent_version": AGENT_VERSION,
+                        "frozen": bool(getattr(sys, "frozen", False)),
+                        "supabase_url": cfg["supabase_url"],
+                        "web_dashboard_url": cfg["web_dashboard_url"],
+                        "has_publishable_key": bool(cfg["supabase_publishable_key"]),
+                        "config_source": cfg.get("config_source", "unknown"),
+                        "cloud_url_valid": url_ok,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0 if (url_ok and bool(cfg["supabase_publishable_key"])) else 1
+
         if args.pair_cloud:
             try:
+                cfg = resolve_cloud_config(args.cloud_url)
                 snapshot = collector.collect(force_refresh=True)
                 device_info = extract_safe_device_info(snapshot.to_dict())
                 paired = sync_client.pair_device(
                     pairing_code=args.pair_cloud,
                     device_info=device_info,
-                    cloud_api_url=args.cloud_url,
+                    cloud_api_url=cfg["supabase_url"],
                     device_name=args.device_name,
                 )
                 print(json.dumps(paired, indent=2, ensure_ascii=False))
@@ -697,6 +729,17 @@ def main(argv: list[str] | None = None) -> int:
             _pause_if_frozen_error(args.no_pause)
             return 1
 
+        print("[CONFIG] Supabase configuration loaded.", flush=True)
+        print("[CLOUD] Connecting to FixIt Cloud...", flush=True)
+        effective_cloud_url = cloud_url or (creds.get("cloud_api_url", "") if creds else "")
+        try:
+            validate_cloud_base_url(effective_cloud_url)
+        except ValueError as exc:
+            print(f"[ERR] Konfigurasi cloud tidak valid: {exc}", file=sys.stderr)
+            _pause_if_frozen_error(args.no_pause)
+            return 1
+        print("[OK] Cloud configuration validated.", flush=True)
+
         initial_telemetry: dict[str, Any] | None = None
         if not args.skip_initial_scan:
             initial_telemetry, _ = _run_initial_auto_diagnosis(
@@ -710,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         pending_cloud_url: str | None = None
 
         if not creds:
-            print("[CLOUD] Mendaftarkan perangkat secara otomatis ke FixIt Cloud (Zero-Config)...", flush=True)
+            print("[DEVICE] Registering or authenticating device...", flush=True)
             try:
                 reg = sync_client.register_anonymous_device(
                     device_uuid=device_uuid,
@@ -721,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
                     issue_claim_token=not browser_disabled,
                 )
                 creds = sync_client.get_paired_credentials()
+                print("[OK] Device authenticated.", flush=True)
                 print(
                     f"[OK] Perangkat '{reg['device_name']}' terdaftar otomatis (backend: {reg['credential_backend']}).",
                     flush=True,
