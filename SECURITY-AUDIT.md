@@ -46,7 +46,7 @@ Dokumen ini merangkum kontrol keamanan yang diaudit dan diterapkan pada arsitekt
 - **Eksekusi Read-Only Tanpa Shell Eksternal Pengguna:**
   `diagnosis_jobs` tidak menerima perintah shell atau path file bebas; Agent hanya membaca daftar `requested_symptoms` yang tervalidasi kode `G*`/`T*` dan mengeksekusi kolektor sensor read-only + Forward Chaining lokal.
 - **CORS Origin Allowlist:**
-  Edge Functions (`supabase/functions/_shared/cors.ts`) membatasi origin browser ke `https://fixit-ten-orcin.vercel.app` (ditambah `FIXIT_ALLOWED_ORIGINS` jika dikonfigurasi server-side) tanpa `localhost` bawaan.
+  Edge Functions (`supabase/functions/_shared/cors.ts`) membatasi origin browser ke `https://fixit-sistem-pakar-diagnosis.vercel.app` (ditambah `FIXIT_ALLOWED_ORIGINS` jika dikonfigurasi server-side) tanpa `localhost` bawaan.
 
 ---
 

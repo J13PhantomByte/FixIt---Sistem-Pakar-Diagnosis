@@ -1,4 +1,4 @@
-const DEFAULT_ALLOWED_ORIGINS = ['https://fixit-ten-orcin.vercel.app'];
+const DEFAULT_ALLOWED_ORIGINS = ['https://fixit-sistem-pakar-diagnosis.vercel.app'];
 
 export function getAllowedOrigins(): Set<string> {
   const raw = Deno.env.get('FIXIT_ALLOWED_ORIGINS') ?? '';

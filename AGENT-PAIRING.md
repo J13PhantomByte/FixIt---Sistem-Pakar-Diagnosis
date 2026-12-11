@@ -6,7 +6,7 @@ Dokumen ini menjelaskan alur lengkap penyambungan komputer Windows (`FixIt-Diagn
 
 ## 1. Alur Pairing Sekali Pakai
 
-1. **Buat Kode di Website (`https://fixit-ten-orcin.vercel.app/#agent`):**
+1. **Buat Kode di Website (`https://fixit-sistem-pakar-diagnosis.vercel.app/#agent`):**
    - Masuk ke akun Supabase FixIt Anda.
    - Isi **Nama Label Perangkat** opsional (misal `Laptop Kerja Windows 11`) lalu klik **Buat Kode Pairing Cloud**.
    - Edge Function `create-device-pairing` menghasilkan kode 8 karakter alfanumerik (berlaku **10 menit**, sekali pakai) dan menyimpannya ke `public.device_pairings` sebagai hash SHA-256 (+ opsional `FIXIT_TOKEN_PEPPER`).

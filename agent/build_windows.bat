@@ -19,7 +19,7 @@ if errorlevel 1 (
 )
 
 echo [4/5] Menyiapkan & memvalidasi konfigurasi publik Supabase tertanam...
-python agent\prepare_build_config.py
+python agent\prepare_build_config.py --update-embedded
 if errorlevel 1 (
   echo Konfigurasi publik Supabase tidak valid atau belum lengkap! Build dibatalkan.
   exit /b 1
@@ -39,6 +39,8 @@ copy /Y "agent\dist\FixIt-Diagnostic-Agent.exe" "%CLEAN_TEST_DIR%\FixIt-Diagnost
 pushd "%CLEAN_TEST_DIR%"
 set "FIXIT_SUPABASE_URL="
 set "FIXIT_SUPABASE_PUBLISHABLE_KEY="
+set "FIXIT_WEB_DASHBOARD_URL="
+set "FIXIT_WEB_URL="
 set "VITE_SUPABASE_URL="
 set "VITE_SUPABASE_PUBLISHABLE_KEY="
 FixIt-Diagnostic-Agent.exe --check-config

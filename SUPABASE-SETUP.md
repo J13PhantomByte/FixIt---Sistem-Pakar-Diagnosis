@@ -39,7 +39,7 @@ supabase db push
 supabase secrets set \
   SUPABASE_URL="https://[PROJECT-REF].supabase.co" \
   SUPABASE_SERVICE_ROLE_KEY="[SUPABASE-SERVICE-ROLE-KEY]" \
-  FIXIT_ALLOWED_ORIGINS="https://fixit-ten-orcin.vercel.app" \
+  FIXIT_ALLOWED_ORIGINS="https://fixit-sistem-pakar-diagnosis.vercel.app" \
   FIXIT_TOKEN_PEPPER="[RANDOM-LONG-HEX-SECRET]"
 ```
 
@@ -68,8 +68,8 @@ supabase functions deploy agent-releases --no-verify-jwt
 ## 5. Konfigurasi Supabase Authentication & Realtime
 
 1. Masuk ke **Authentication → URL Configuration** di Dashboard Supabase:
-   - **Site URL:** `https://fixit-ten-orcin.vercel.app`
-   - **Redirect URLs:** `https://fixit-ten-orcin.vercel.app/**` (tambahkan URL development lokal Anda sendiri jika diperlukan saat testing lokal).
+   - **Site URL:** `https://fixit-sistem-pakar-diagnosis.vercel.app`
+   - **Redirect URLs:** `https://fixit-sistem-pakar-diagnosis.vercel.app/**` (tambahkan URL development lokal Anda sendiri jika diperlukan saat testing lokal).
 2. Pastikan **Authentication → Providers → Email** aktif sesuai kebutuhan konfirmasi email / reset kata sandi.
 3. Pastikan pada **Database → Replication (`supabase_realtime`)**, tabel `devices`, `diagnoses`, dan `diagnosis_jobs` berstatus aktif.
 

@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 
 from agent.embedded_config import EMBEDDED_PUBLIC_CLOUD_CONFIG
 
-DEFAULT_WEB_DASHBOARD_URL = "https://fixit-ten-orcin.vercel.app"
+DEFAULT_WEB_DASHBOARD_URL = "https://fixit-sistem-pakar-diagnosis.vercel.app"
 _FORBIDDEN_KEY_MARKERS = ("service_role", "postgres", "secret_key", "sb_secret_")
 
 
@@ -132,7 +132,7 @@ def load_dev_dotenv_config() -> dict[str, str]:
     ).strip()
     if dev_key and is_safe_public_key(dev_key):
         result["supabase_publishable_key"] = dev_key
-    dev_web = (raw_vars.get("FIXIT_WEB_URL") or "").strip()
+    dev_web = (raw_vars.get("FIXIT_WEB_DASHBOARD_URL") or raw_vars.get("FIXIT_WEB_URL") or "").strip()
     if dev_web:
         result["web_dashboard_url"] = dev_web
     return result
@@ -172,7 +172,11 @@ def resolve_cloud_config(cloud_url_override: str | None = None) -> dict[str, str
             or ""
         ).strip()
     )
-    env_web = "" if is_frozen else (os.getenv("FIXIT_WEB_URL") or "").strip()
+    env_web = (
+        ""
+        if is_frozen
+        else (os.getenv("FIXIT_WEB_DASHBOARD_URL") or os.getenv("FIXIT_WEB_URL") or "").strip()
+    )
 
     cli_url = str(cloud_url_override or "").strip()
     if cli_url:

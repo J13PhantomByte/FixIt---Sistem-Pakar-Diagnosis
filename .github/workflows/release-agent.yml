@@ -40,14 +40,14 @@ jobs:
         run: |
           python -m unittest backend/tests/test_diagnosis.py backend/tests/test_agent.py backend/tests/test_local_diagnosis_sync.py -v
 
-      - name: Generate and validate public Zero-Config build_config.json
+      - name: Generate and validate embedded Zero-Config configuration
         shell: pwsh
         env:
-          FIXIT_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
-          FIXIT_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
-          FIXIT_WEB_URL: ${{ vars.FIXIT_WEB_URL }}
+          FIXIT_SUPABASE_URL: ${{ vars.FIXIT_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          FIXIT_SUPABASE_PUBLISHABLE_KEY: ${{ vars.FIXIT_SUPABASE_PUBLISHABLE_KEY || vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          FIXIT_WEB_DASHBOARD_URL: ${{ vars.FIXIT_WEB_DASHBOARD_URL || vars.FIXIT_WEB_URL }}
         run: |
-          python agent/prepare_build_config.py
+          python agent/prepare_build_config.py --update-embedded
 
       - name: Build FixIt-Diagnostic-Agent.exe with PyInstaller
         run: |
@@ -64,6 +64,8 @@ jobs:
 
           Remove-Item Env:FIXIT_SUPABASE_URL -ErrorAction SilentlyContinue
           Remove-Item Env:FIXIT_SUPABASE_PUBLISHABLE_KEY -ErrorAction SilentlyContinue
+          Remove-Item Env:FIXIT_WEB_DASHBOARD_URL -ErrorAction SilentlyContinue
+          Remove-Item Env:FIXIT_WEB_URL -ErrorAction SilentlyContinue
           Remove-Item Env:VITE_SUPABASE_URL -ErrorAction SilentlyContinue
           Remove-Item Env:VITE_SUPABASE_PUBLISHABLE_KEY -ErrorAction SilentlyContinue
 
@@ -74,6 +76,9 @@ jobs:
             $cfgJson = $cfgOut | ConvertFrom-Json
             if (-not $cfgJson.cloud_url_valid -or -not $cfgJson.has_publishable_key -or -not $cfgJson.frozen) {
               throw "Konfigurasi publik tertanam pada EXE tidak valid: $cfgOut"
+            }
+            if ($cfgJson.web_dashboard_url -ne "https://fixit-sistem-pakar-diagnosis.vercel.app") {
+              throw "web_dashboard_url EXE tidak sesuai: $($cfgJson.web_dashboard_url)"
             }
             & $copiedExe --self-check
             if ($LASTEXITCODE -ne 0) { throw "EXE --self-check gagal!" }

@@ -241,6 +241,9 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                     from unittest.mock import patch
 
                     with (
+                        patch("agent.credentials._win_read_generic_credential", return_value=None),
+                        patch("agent.credentials._win_write_generic_credential", return_value=False),
+                        patch("agent.credentials._win_delete_generic_credential", return_value=False),
                         patch("agent.config.load_embedded_public_config", return_value={}),
                         patch("agent.config.load_bundled_build_config", return_value={}),
                         patch("agent.config.load_dev_dotenv_config", return_value={}),
@@ -407,12 +410,20 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
 
                 old_env = {
                     k: os.environ.get(k)
-                    for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "FIXIT_WEB_URL", "FIXIT_SUPABASE_URL")
+                    for k in (
+                        "HOME",
+                        "USERPROFILE",
+                        "LOCALAPPDATA",
+                        "FIXIT_WEB_DASHBOARD_URL",
+                        "FIXIT_WEB_URL",
+                        "FIXIT_SUPABASE_URL",
+                    )
                 }
                 os.environ["HOME"] = tmp_dir
                 os.environ["USERPROFILE"] = tmp_dir
                 os.environ["LOCALAPPDATA"] = tmp_dir
-                os.environ["FIXIT_WEB_URL"] = "https://fixit-ten-orcin.vercel.app"
+                os.environ["FIXIT_WEB_DASHBOARD_URL"] = "https://fixit-sistem-pakar-diagnosis.vercel.app"
+                os.environ.pop("FIXIT_WEB_URL", None)
                 os.environ.pop("FIXIT_SUPABASE_URL", None)
 
                 opened_urls: list[str] = []
@@ -463,6 +474,9 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
 
                 try:
                     with (
+                        patch("agent.credentials._win_read_generic_credential", return_value=None),
+                        patch("agent.credentials._win_write_generic_credential", return_value=False),
+                        patch("agent.credentials._win_delete_generic_credential", return_value=False),
                         patch.object(CloudSyncClient, "register_anonymous_device", fake_register),
                         patch.object(
                             CloudSyncClient,
@@ -480,7 +494,7 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                     self.assertIsNotNone(reg_calls[0]["telemetry_snapshot"])
                     self.assertEqual(
                         opened_urls,
-                        ["https://fixit-ten-orcin.vercel.app/#agent?claim=fxt_claim_secret_browser_token_456"],
+                        ["https://fixit-sistem-pakar-diagnosis.vercel.app/#agent?claim=fxt_claim_secret_browser_token_456"],
                     )
 
                     log_file = (
@@ -636,6 +650,7 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 "VITE_SUPABASE_URL",
                 "VITE_SUPABASE_PUBLISHABLE_KEY",
                 "VITE_SUPABASE_ANON_KEY",
+                "FIXIT_WEB_DASHBOARD_URL",
                 "FIXIT_WEB_URL",
             )
         }
@@ -650,9 +665,25 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 cfg["supabase_publishable_key"],
                 "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
             )
-            self.assertEqual(cfg["web_dashboard_url"], "https://fixit-ten-orcin.vercel.app")
+            self.assertEqual(cfg["web_dashboard_url"], "https://fixit-sistem-pakar-diagnosis.vercel.app")
             self.assertEqual(cfg["config_source"], "embedded_build_config")
             self.assertNotIn("service_role", json.dumps(EMBEDDED_PUBLIC_CLOUD_CONFIG).lower())
+
+            # Empty env vars must NEVER override valid embedded production config
+            os.environ["FIXIT_SUPABASE_URL"] = ""
+            os.environ["FIXIT_SUPABASE_PUBLISHABLE_KEY"] = ""
+            os.environ["FIXIT_WEB_DASHBOARD_URL"] = ""
+            with patch("agent.config.load_bundled_build_config", return_value={}):
+                cfg_empty_env = resolve_cloud_config()
+            self.assertEqual(cfg_empty_env["supabase_url"], "https://uzhgqasjjncnyqxypdvt.supabase.co")
+            self.assertEqual(
+                cfg_empty_env["supabase_publishable_key"],
+                "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
+            )
+            self.assertEqual(
+                cfg_empty_env["web_dashboard_url"],
+                "https://fixit-sistem-pakar-diagnosis.vercel.app",
+            )
 
             # 2. Priority check: Embedded build-time config beats dev dotenv & env vars
             os.environ["FIXIT_SUPABASE_URL"] = "https://env-dev.supabase.co"
@@ -684,24 +715,39 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
 
             # 3. Missing configuration during development returns missing & exits 1 on --check-config
             os.environ.pop("FIXIT_SUPABASE_URL", None)
+            missing_stdout = io.StringIO()
             with (
                 patch("agent.config.load_bundled_build_config", return_value={}),
                 patch("agent.config.load_embedded_public_config", return_value={}),
                 patch("agent.config.load_dev_dotenv_config", return_value={}),
+                patch("sys.stdout", missing_stdout),
             ):
                 missing_cfg = resolve_cloud_config()
                 self.assertEqual(missing_cfg["supabase_url"], "")
                 self.assertEqual(missing_cfg["config_source"], "missing")
                 self.assertEqual(agent_main(["--check-config"]), 1)
+            missing_json = json.loads(missing_stdout.getvalue())
+            self.assertEqual(missing_json["config_source"], "missing")
+            self.assertFalse(missing_json["cloud_url_valid"])
 
             # 4. Packaged EXE simulation (sys.frozen=True, sys._MEIPASS with agent/build_config.json, NO .env, hostile env vars ignored)
             with tempfile.TemporaryDirectory() as meipass_dir:
                 bundled_path = Path(meipass_dir) / "agent" / "build_config.json"
-                generated = generate_build_config(bundled_path)
+                embedded_mod_copy = Path(meipass_dir) / "embedded_config.py"
+                generated = generate_build_config(
+                    bundled_path,
+                    embedded_module_path=embedded_mod_copy,
+                    update_embedded_module=True,
+                )
                 self.assertEqual(generated["supabase_url"], "https://uzhgqasjjncnyqxypdvt.supabase.co")
+                self.assertEqual(
+                    generated["web_dashboard_url"],
+                    "https://fixit-sistem-pakar-diagnosis.vercel.app",
+                )
                 raw_generated = bundled_path.read_text(encoding="utf-8")
                 self.assertNotIn("service_role", raw_generated.lower())
                 self.assertNotIn("sb_secret_", raw_generated.lower())
+                self.assertIn("fixit-sistem-pakar-diagnosis.vercel.app", embedded_mod_copy.read_text(encoding="utf-8"))
 
                 os.environ["FIXIT_SUPABASE_URL"] = "http://evil-override.local"
                 os.environ["FIXIT_SUPABASE_PUBLISHABLE_KEY"] = "service_role_should_be_ignored"
@@ -718,6 +764,10 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                         frozen_cfg["supabase_publishable_key"],
                         "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
                     )
+                    self.assertEqual(
+                        frozen_cfg["web_dashboard_url"],
+                        "https://fixit-sistem-pakar-diagnosis.vercel.app",
+                    )
                     self.assertEqual(frozen_cfg["config_source"], "bundled_build_config")
 
                     check_code = agent_main(["--check-config"])
@@ -728,6 +778,10 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 self.assertTrue(printed_check["cloud_url_valid"])
                 self.assertTrue(printed_check["has_publishable_key"])
                 self.assertEqual(printed_check["supabase_url"], "https://uzhgqasjjncnyqxypdvt.supabase.co")
+                self.assertEqual(
+                    printed_check["web_dashboard_url"],
+                    "https://fixit-sistem-pakar-diagnosis.vercel.app",
+                )
                 # Secret/key string must not be printed by --check-config
                 self.assertNotIn("sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ", stdout_buf.getvalue())
 
@@ -769,6 +823,8 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                         "LOCALAPPDATA",
                         "FIXIT_SUPABASE_URL",
                         "FIXIT_SUPABASE_PUBLISHABLE_KEY",
+                        "FIXIT_WEB_DASHBOARD_URL",
+                        "FIXIT_WEB_URL",
                         "VITE_SUPABASE_URL",
                         "VITE_SUPABASE_PUBLISHABLE_KEY",
                     )
@@ -779,6 +835,8 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                 for k in (
                     "FIXIT_SUPABASE_URL",
                     "FIXIT_SUPABASE_PUBLISHABLE_KEY",
+                    "FIXIT_WEB_DASHBOARD_URL",
+                    "FIXIT_WEB_URL",
                     "VITE_SUPABASE_URL",
                     "VITE_SUPABASE_PUBLISHABLE_KEY",
                 ):
@@ -788,6 +846,7 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                     # A. Fresh zero-config startup without CLI args, env vars, or stdin prompts
                     stdout_a = io.StringIO()
                     seen_cloud_urls: list[str] = []
+                    opened_urls: list[str] = []
 
                     def fake_reg(
                         _self: CloudSyncClient,
@@ -821,6 +880,9 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                         }
 
                     with (
+                        patch("agent.credentials._win_read_generic_credential", return_value=None),
+                        patch("agent.credentials._win_write_generic_credential", return_value=False),
+                        patch("agent.credentials._win_delete_generic_credential", return_value=False),
                         patch("builtins.input", side_effect=AssertionError("Agent must never prompt for input")),
                         patch.object(CloudSyncClient, "register_anonymous_device", fake_reg),
                         patch.object(
@@ -828,13 +890,17 @@ class TestCloudDiagnosticAgent(unittest.TestCase):
                             "flush_pending",
                             return_value={"attempted": 1, "synced": 1, "failed": 0},
                         ),
-                        patch("agent.main.webbrowser.open", return_value=True),
+                        patch("agent.main.webbrowser.open", side_effect=lambda u, new=2: opened_urls.append(u) or True),
                         patch("agent.main.run_worker_loop", return_value=0),
                         patch("sys.stdout", stdout_a),
                     ):
                         exit_a = agent_main([])
                     self.assertEqual(exit_a, 0)
                     self.assertEqual(seen_cloud_urls, ["https://uzhgqasjjncnyqxypdvt.supabase.co"])
+                    self.assertEqual(
+                        opened_urls,
+                        ["https://fixit-sistem-pakar-diagnosis.vercel.app/#agent?claim=fxt_claim_prod_secret_888"],
+                    )
                     out_a = stdout_a.getvalue()
                     self.assertIn("[INIT] FixIt Diagnostic Agent", out_a)
                     self.assertIn("[OK] Knowledge Base loaded", out_a)

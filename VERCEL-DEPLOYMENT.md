@@ -1,6 +1,6 @@
 # Panduan Deployment Vercel — FixIt Frontend SPA
 
-Website produksi FixIt (`https://fixit-ten-orcin.vercel.app`) dideploy ke **Vercel** sebagai static Single Page Application (`Vite` + `React` + `TypeScript`) tanpa serverless Python runtime dan tanpa komunikasi ke `localhost`/`127.0.0.1:47200`.
+Website produksi FixIt (`https://fixit-sistem-pakar-diagnosis.vercel.app`) dideploy ke **Vercel** sebagai static Single Page Application (`Vite` + `React` + `TypeScript`) tanpa serverless Python runtime dan tanpa komunikasi ke `localhost`/`127.0.0.1:47200`.
 
 ---
 
@@ -48,6 +48,6 @@ Setiap respons aset dan HTML di Vercel otomatis menyertakan:
 ## 4. Verifikasi Pasca-Deployment
 
 Setelah deployment Vercel selesai:
-1. Buka `https://fixit-ten-orcin.vercel.app/#agent`.
+1. Buka `https://fixit-sistem-pakar-diagnosis.vercel.app/#agent`.
 2. Pastikan tidak ada prompt *Local network access* maupun request jaringan ke `127.0.0.1:47200` pada tab **Network** DevTools.
 3. Masuk menggunakan akun Supabase, buat Kode Pairing Cloud, pasangkan `FixIt-Diagnostic-Agent.exe`, lalu uji **Minta Diagnosis Agent** hingga status berpindah `Menunggu Agent` → `Diambil Agent` → `Memindai & Forward Chaining` → `Selesai`.

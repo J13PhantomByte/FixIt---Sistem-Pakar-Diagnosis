@@ -10,5 +10,5 @@ from __future__ import annotations
 EMBEDDED_PUBLIC_CLOUD_CONFIG: dict[str, str] = {
     "supabase_url": "https://uzhgqasjjncnyqxypdvt.supabase.co",
     "supabase_publishable_key": "sb_publishable_11q5wpWjQJigjLvxg83dkA_wxr8QvtQ",
-    "web_dashboard_url": "https://fixit-ten-orcin.vercel.app",
+    "web_dashboard_url": "https://fixit-sistem-pakar-diagnosis.vercel.app",
 }

@@ -9,7 +9,7 @@ FixIt adalah platform sistem pakar berbasis aturan (`IF-THEN`) dengan metode **F
 FixIt memisahkan klien web dan klien PC Agent sepenuhnya agar komunikasi berjalan aman melalui **Supabase Cloud**:
 
 1. **Website Client (`src/` — React 19 + TypeScript + Vite + Tailwind CSS di Vercel)**
-   - Dihosting sebagai static SPA murni (`https://fixit-ten-orcin.vercel.app`) tanpa server Python dan tanpa koneksi ke `127.0.0.1` / `localhost` / port `47200`.
+   - Dihosting sebagai static SPA murni (`https://fixit-sistem-pakar-diagnosis.vercel.app`) tanpa server Python dan tanpa koneksi ke `127.0.0.1` / `localhost` / port `47200`.
    - Menggunakan `@supabase/supabase-js` (HTTPS/WSS wajib) untuk **Supabase Auth**, query **PostgreSQL + RLS**, memicu job diagnosis jarak jauh pada `diagnosis_jobs`, dan berlangganan pembaruan langsung via **Supabase Realtime** (`diagnosis_jobs`, `diagnoses`, `devices`).
    - Diagnosis gejala manual pada tab **Diagnosis** berjalan langsung di browser via port TypeScript deterministik (`src/data/knowledgeBase.ts` & `src/engine/forwardChaining.ts`).
 
